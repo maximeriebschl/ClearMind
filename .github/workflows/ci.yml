@@ -35,8 +35,29 @@ jobs:
       - name: Release-Build erstellen
         run: cargo build --release --locked
 
+      - name: cargo-deny installieren
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "0.22.3"
+          $asset = "cargo-deny-$version-x86_64-pc-windows-msvc"
+          $base = "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version"
+          $archive = Join-Path $env:RUNNER_TEMP "$asset.tar.gz"
+          $checksum = Join-Path $env:RUNNER_TEMP "$asset.tar.gz.sha256"
+          Invoke-WebRequest -Uri "$base/$asset.tar.gz" -OutFile $archive
+          Invoke-WebRequest -Uri "$base/$asset.tar.gz.sha256" -OutFile $checksum
+          $expected = ((Get-Content $checksum -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "SHA-256-Pruefsumme von cargo-deny stimmt nicht." }
+          $dir = Join-Path $env:RUNNER_TEMP $asset
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          tar.exe -xzf $archive -C $dir
+          $exe = Get-ChildItem -Path $dir -Recurse -Filter "cargo-deny.exe" | Select-Object -First 1
+          if (-not $exe) { throw "cargo-deny.exe nicht im Archiv gefunden." }
+          $exe.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
       - name: Lizenzen, Sicherheitsmeldungen und Quellen prüfen
-        uses: EmbarkStudios/cargo-deny-action@v2
+        run: cargo deny --locked check
 
       - name: Windows-App als Artefakt hochladen
         if: github.event_name == 'push'

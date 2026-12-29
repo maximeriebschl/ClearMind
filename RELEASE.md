@@ -103,7 +103,10 @@ Pull Requests gegen `main`:
 2. `cargo clippy --all-targets --locked -- -D warnings`
 3. `cargo test --locked`
 4. `cargo build --release --locked`
-5. `cargo-deny` über `EmbarkStudios/cargo-deny-action@v2`
+5. `cargo-deny` 0.22.3: Installation aus dem offiziellen GitHub-Release
+   (Windows-Binary, SHA-256 gegen die mitgelieferte Prüfsummendatei
+   verifiziert), danach `cargo deny --locked check`. Keine
+   Container-Action, damit der Schritt auf `windows-latest` läuft.
 6. Bei Push-Events: Hochladen von `target/release/clearmind.exe` als
    Workflow-Artefakt `ClearMind-windows-x64` (`actions/upload-artifact@v4`,
    30 Tage Aufbewahrung). Bei Pull Requests wird kein Artefakt erzeugt.
