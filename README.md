@@ -227,8 +227,10 @@ Formatierung, Clippy, Tests, Release-Build und `cargo-deny` aus. Nach einem
 erfolgreichen Push baut sie die Windows-App und legt `clearmind.exe` als
 Workflow-Artefakt `ClearMind-windows-x64` ab (in der Actions-Ansicht unter
 „Artifacts“ als ZIP herunterladbar, 30 Tage Aufbewahrung). Bei Pull Requests
-wird nur geprüft, kein Artefakt hochgeladen. Ein Lauf auf GitHub lag beim
-Erstellen dieses Dokuments noch nicht vor.
+wird nur geprüft, kein Artefakt hochgeladen. Der CI-Lauf auf GitHub für Commit
+`bb8583f` war erfolgreich (Run 52549948925 am 29.12.2026) und stellte das
+Artefakt `ClearMind-windows-x64` bereit; der Release-Workflow wurde noch nicht
+ausgeführt.
 
 ## Performance
 

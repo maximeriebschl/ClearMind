@@ -117,8 +117,12 @@ nicht dem Paket-Gate des Release-Workflows (kein `LICENSE`/`THIRD_PARTY_NOTICES`
 im ZIP). Für eine Weitergabe an Dritte gelten die Voraussetzungen oben
 (Lizenz, Markenprüfung, `THIRD_PARTY_NOTICES.md`).
 
-Der Workflow-Lauf auf GitHub ist beim Erstellen dieses Dokuments noch nicht
-verifiziert.
+Der CI-Lauf auf GitHub für Commit `bb8583f` war am 29.12.2026 erfolgreich
+(Run 52549948925, alle Schritte grün) und stellte das Artefakt
+`ClearMind-windows-x64` bereit. Der vorherige Lauf für `64ef9f5` war im
+`cargo-deny`-Schritt gescheitert, weil die ursprünglich verwendete
+Container-Action nicht auf `windows-latest` läuft; seit `bb8583f` wird
+`cargo-deny` als Windows-Binary aus dem offiziellen Release installiert.
 
 ### `.github/workflows/release.yml`
 
@@ -142,7 +146,8 @@ Nur manuell startbar (`workflow_dispatch`) mit Eingabe `create_release`
 
 Die Freigabe erfolgt in den GitHub-Repository-Einstellungen unter *Variables*
 (`BRAND_REVIEW_APPROVED=true`). Sie darf erst gesetzt werden, wenn die
-Voraussetzungen oben erfüllt sind.
+Voraussetzungen oben erfüllt sind. Der Release-Workflow wurde bislang nicht
+auf GitHub ausgeführt (weder im Standardfall noch mit Freigabe).
 
 ## Ablauf eines späteren Releases
 

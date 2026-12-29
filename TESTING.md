@@ -54,8 +54,11 @@ Ergebnis vom 29.12.2026:
 | `cargo build --release` | erfolgreich, `target\release\clearmind.exe` |
 | `cargo deny check` | `advisories ok, bans ok, licenses ok, sources ok` |
 
-Die CI-Workflows unter `.github/workflows/` führen dieselben Schritte aus; ein
-Lauf auf GitHub ist beim Erstellen dieses Dokuments noch nicht verifiziert.
+Die CI-Pipeline unter `.github/workflows/ci.yml` führt dieselben Schritte auf
+`windows-latest` aus (plus Upload der gebauten EXE als Artefakt bei Push). Der
+Lauf auf GitHub für Commit `bb8583f` war am 29.12.2026 erfolgreich (Run
+52549948925, alle Schritte grün, Artefakt `ClearMind-windows-x64` vorhanden).
+Der Release-Workflow wurde auf GitHub noch nicht ausgeführt.
 
 ### 1.2 Testumfang
 
@@ -208,7 +211,8 @@ und müssen vor einem Release auf Zielhardware nachgeholt werden:
 - [ ] Windows 10 (alle Tests wiederholen; das Manifest unterstützt Windows 7–11, entwickelt und geprüft wurde nur auf Windows 11).
 - [ ] Verhalten bei eingeschränkten Schreibrechten auf `%APPDATA%\ClearMind`.
 - [ ] Laufzeitprüfung mit Netzwerk-/Prozessmonitor (keine Verbindungen, keine unerwarteten Kindprozesse).
-- [ ] CI-/Release-Workflow-Lauf auf GitHub.
+- [x] CI-Lauf auf GitHub (`ci.yml`): erfolgreich für Commit `bb8583f` (Run 52549948925), inklusive Artefakt `ClearMind-windows-x64`.
+- [ ] Release-Workflow (`release.yml`) auf GitHub ausführen (Standardfall ohne Freigabe: nur Prüfungen; mit Freigabe erst nach Klärung von Name und Lizenz).
 
 Nachweise zu den bereits durchgeführten Laufzeittests (Screenshots,
 Pixelanalyse, Testergebnisse) wurden lokal unter
