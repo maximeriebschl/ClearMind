@@ -67,6 +67,10 @@ nicht abschließend geklärt (siehe [LEGAL-NOTES.md](LEGAL-NOTES.md)).
   CI-/Release-Workflows und PR-Vorlage.
 - `deny.toml` und `cargo-deny`-Prüfung für Lizenzen, Sicherheitsmeldungen,
   Quellen und Bans.
+- CI-Pipeline auf `windows-latest`: Formatierung, Clippy, Tests,
+  Release-Build und `cargo-deny` bei jedem Push auf einen Branch und bei Pull
+  Requests gegen `main`; nach erfolgreichem Push wird die gebaute
+  `clearmind.exe` als Artefakt `ClearMind-windows-x64` bereitgestellt.
 
 ### Sicherheit und Datenschutz
 

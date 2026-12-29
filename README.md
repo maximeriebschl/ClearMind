@@ -219,9 +219,16 @@ cargo deny check
 Stand der lokalen Prüfung (29.12.2026, Windows 11 Pro Build 26300, Rust
 1.101.0): Formatierung und Clippy ohne Befund, 80 Tests bestanden (53 Unit-Tests
 plus 27 Integrationstests), Release-Build erfolgreich, `cargo deny check`
-meldet `advisories ok, bans ok, licenses ok, sources ok`. Die CI-Workflows unter
-`.github/workflows/` sind vorbereitet; ein Lauf auf GitHub lag beim Erstellen
-dieses Dokuments noch nicht vor.
+meldet `advisories ok, bans ok, licenses ok, sources ok`.
+
+Die CI-Pipeline (`.github/workflows/ci.yml`) läuft auf `windows-latest` bei
+jedem Push auf einen Branch sowie bei Pull Requests gegen `main`. Sie führt
+Formatierung, Clippy, Tests, Release-Build und `cargo-deny` aus. Nach einem
+erfolgreichen Push baut sie die Windows-App und legt `clearmind.exe` als
+Workflow-Artefakt `ClearMind-windows-x64` ab (in der Actions-Ansicht unter
+„Artifacts“ als ZIP herunterladbar, 30 Tage Aufbewahrung). Bei Pull Requests
+wird nur geprüft, kein Artefakt hochgeladen. Ein Lauf auf GitHub lag beim
+Erstellen dieses Dokuments noch nicht vor.
 
 ## Performance
 

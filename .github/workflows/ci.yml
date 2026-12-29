@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - "**"
   pull_request:
     branches: [main]
 
@@ -10,8 +11,8 @@ permissions:
   contents: read
 
 jobs:
-  checks:
-    name: Format, Clippy, Tests, Build, Lizenzen
+  build:
+    name: Windows-App bauen und prüfen
     runs-on: windows-latest
     steps:
       - name: Repository auschecken
@@ -36,3 +37,12 @@ jobs:
 
       - name: Lizenzen, Sicherheitsmeldungen und Quellen prüfen
         uses: EmbarkStudios/cargo-deny-action@v2
+
+      - name: Windows-App als Artefakt hochladen
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClearMind-windows-x64
+          path: target/release/clearmind.exe
+          if-no-files-found: error
+          retention-days: 30

@@ -96,14 +96,23 @@ Zusätzlich auf einem echten Desktop:
 
 ### `.github/workflows/ci.yml`
 
-Läuft bei Push auf `main` und bei Pull Requests gegen `main` auf
-`windows-latest`:
+Läuft auf `windows-latest` bei jedem Push auf einen Branch (`**`) sowie bei
+Pull Requests gegen `main`:
 
 1. `cargo fmt --check`
 2. `cargo clippy --all-targets --locked -- -D warnings`
 3. `cargo test --locked`
 4. `cargo build --release --locked`
 5. `cargo-deny` über `EmbarkStudios/cargo-deny-action@v2`
+6. Bei Push-Events: Hochladen von `target/release/clearmind.exe` als
+   Workflow-Artefakt `ClearMind-windows-x64` (`actions/upload-artifact@v4`,
+   30 Tage Aufbewahrung). Bei Pull Requests wird kein Artefakt erzeugt.
+
+Das Artefakt ist ein internes Build-Ergebnis für den jeweiligen Workflow-Lauf
+und kein GitHub-Release; es enthält nur `clearmind.exe` und unterliegt damit
+nicht dem Paket-Gate des Release-Workflows (kein `LICENSE`/`THIRD_PARTY_NOTICES`
+im ZIP). Für eine Weitergabe an Dritte gelten die Voraussetzungen oben
+(Lizenz, Markenprüfung, `THIRD_PARTY_NOTICES.md`).
 
 Der Workflow-Lauf auf GitHub ist beim Erstellen dieses Dokuments noch nicht
 verifiziert.
