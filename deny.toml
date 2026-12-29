@@ -1,0 +1,39 @@
+# cargo-deny configuration for ClearMind.
+#
+# ClearMind itself is currently published without a license (see
+# LEGAL-NOTES.md); third-party crates must use one of the permissive licenses
+# listed below.
+
+[graph]
+targets = []
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+# ClearMind has no project license yet; ignore the workspace crate itself.
+private = { ignore = true }
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+highlight = "all"
+# Keep duplicate crate versions visible but non-fatal; the dependency tree is
+# small and duplicates only come from build-time crates.
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

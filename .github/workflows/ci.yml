@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Format, Clippy, Tests, Build, Lizenzen
+    runs-on: windows-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Formatierung prüfen
+        run: cargo fmt --check
+
+      - name: Clippy prüfen
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests ausführen
+        run: cargo test --locked
+
+      - name: Release-Build erstellen
+        run: cargo build --release --locked
+
+      - name: Lizenzen, Sicherheitsmeldungen und Quellen prüfen
+        uses: EmbarkStudios/cargo-deny-action@v2

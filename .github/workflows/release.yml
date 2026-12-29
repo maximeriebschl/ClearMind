@@ -1,0 +1,113 @@
+name: Release
+
+# Manuell startbar. Ohne ausdrückliche Freigabe entsteht nur ein Prüf-Lauf,
+# kein Release-Paket:
+#   - Input create_release muss "true" sein,
+#   - Repository-Variable BRAND_REVIEW_APPROVED muss "true" sein,
+#   - LICENSE und THIRD_PARTY_NOTICES.md müssen im Repository vorhanden sein.
+# Siehe LEGAL-NOTES.md und RELEASE.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Release-Paket erstellen (nur nach bestandener Marken- und Lizenzprüfung)"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Prüfungen
+    runs-on: windows-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Formatierung prüfen
+        run: cargo fmt --check
+
+      - name: Clippy prüfen
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests ausführen
+        run: cargo test --locked
+
+      - name: Release-Build erstellen
+        run: cargo build --release --locked
+
+      - name: Lizenzen, Sicherheitsmeldungen und Quellen prüfen
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  package:
+    name: Release-Paket
+    needs: checks
+    # Standardfall: Input "false" oder Variable nicht gesetzt -> Job wird übersprungen.
+    if: ${{ inputs.create_release == 'true' && vars.BRAND_REVIEW_APPROVED == 'true' }}
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Release-Build erstellen
+        run: cargo build --release --locked
+
+      - name: Lizenz- und Markenfreigabe prüfen
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath "LICENSE")) {
+            Write-Error "LICENSE fehlt. Ohne festgelegte Projektlizenz wird kein Release-Paket erstellt (siehe LEGAL-NOTES.md)."
+            exit 1
+          }
+          if (-not (Test-Path -LiteralPath "THIRD_PARTY_NOTICES.md")) {
+            Write-Error "THIRD_PARTY_NOTICES.md fehlt. Ohne Lizenzhinweise der Drittanbieter wird kein Release-Paket erstellt (siehe LEGAL-NOTES.md)."
+            exit 1
+          }
+
+      - name: Paket schnüren
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $version) { throw "Version konnte nicht aus Cargo.toml gelesen werden." }
+          $staging = "dist/staging"
+          New-Item -ItemType Directory -Force $staging | Out-Null
+          Copy-Item "target/release/clearmind.exe" $staging
+          foreach ($doc in @("README.md", "CHANGELOG.md", "PRIVACY.md", "LEGAL-NOTES.md", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
+            Copy-Item $doc $staging
+          }
+          $zip = "dist/ClearMind-$version-windows-x64.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path "$staging/*" -DestinationPath $zip
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: GitHub-Release veröffentlichen
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "v$env:VERSION"
+          $asset = "dist/ClearMind-$env:VERSION-windows-x64.zip"
+          if (git ls-remote --tags origin "refs/tags/$tag") {
+            throw "Tag $tag existiert bereits. Version in Cargo.toml erhöhen."
+          }
+          gh release create $tag $asset --target $env:GITHUB_SHA --title "ClearMind $env:VERSION" --notes-file CHANGELOG.md --prerelease

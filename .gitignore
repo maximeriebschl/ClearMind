@@ -1,0 +1,14 @@
+# Cargo build output
+/target/
+
+# Temporary files
+*.tmp
+*.rs.bk
+
+# Local packaging output
+/dist/
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store

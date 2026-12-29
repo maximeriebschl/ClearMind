@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title desc">
+  <title id="title">ClearMind Logo</title>
+  <desc id="desc">Hellblaues abgerundetes Quadrat mit dunkelblauem offenem Kreis, reduziertem Horizont und einem Lichtpunkt.</desc>
+
+  <!-- Rounded square, light blue -->
+  <rect x="8" y="8" width="240" height="240" rx="56" ry="56" fill="#65B7F0"/>
+
+  <!-- Optionally a subtle lighter inner sheen would add noise; the design stays flat. -->
+
+  <!-- Open circle (dark blue), gap at the bottom -->
+  <path d="M 169.5 190.2 A 82 82 0 1 0 86.5 190.2"
+        fill="none" stroke="#17324D" stroke-width="20" stroke-linecap="round"/>
+
+  <!-- Reduced horizon (dark blue horizontal line) -->
+  <line x1="84" y1="150" x2="172" y2="150"
+        stroke="#17324D" stroke-width="14" stroke-linecap="round"/>
+
+  <!-- Light point sitting on the horizon -->
+  <circle cx="128" cy="128" r="15" fill="#EAF6FF"/>
+</svg>
