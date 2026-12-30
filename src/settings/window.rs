@@ -5,13 +5,15 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetStockObject, InvalidateRect,
-    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, HBRUSH, HDC, HFONT, NULL_PEN,
-    PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
+    GetStockObject, InvalidateRect, MonitorFromRect, MonitorFromWindow, RoundRect, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, HBRUSH, HDC, HFONT, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, NULL_PEN, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ODT_BUTTON,
@@ -19,13 +21,14 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, PostMessageW,
-    SendMessageW, SetForegroundWindow, ShowWindow, SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK,
-    BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CREATESTRUCTW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_NUMBER, ES_WANTRETURN, IDCANCEL, IDOK, SPI_GETWORKAREA, SW_SHOWNORMAL, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WS_CAPTION, WS_CHILD,
+    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, MoveWindow,
+    PostMessageW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW,
+    CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CREATESTRUCTW,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NUMBER, ES_WANTRETURN, IDCANCEL, IDOK,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WS_CAPTION, WS_CHILD,
     WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
     WS_VISIBLE, WS_VSCROLL,
 };
@@ -56,9 +59,12 @@ pub const SETTINGS_CLASS: &str = "ClearMindSettings";
 pub const TIMER_REFRESH: usize = 4;
 const REFRESH_INTERVAL_MS: u32 = 1000;
 
-// Logical client size at 96 DPI; scaled by the DPI of the primary monitor.
+// Logical client size at 96 DPI; scaled by the effective DPI, clamped to the
+// monitor work area.
 const CLIENT_WIDTH: i32 = 620;
 const CLIENT_HEIGHT: i32 = 648;
+const SETTINGS_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+const SETTINGS_EX_STYLE: u32 = WS_EX_CONTROLPARENT;
 
 /// Maximum number of characters accepted by the text edit control. Slightly
 /// above the validated limit so the validation error can be demonstrated.
@@ -73,53 +79,130 @@ struct Fonts {
     emphasis: HFONT,
 }
 
+impl Fonts {
+    fn create(scale: f32) -> Self {
+        let s = |value: i32| -> i32 { (value as f32 * scale).round().max(1.0) as i32 };
+        // SAFETY: font creation only allocates GDI objects owned by the context.
+        Self {
+            title: create_font(s(30), FONT_WEIGHT_SEMIBOLD),
+            subtitle: create_font(s(13), FONT_WEIGHT_REGULAR),
+            section: create_font(s(14), FONT_WEIGHT_SEMIBOLD),
+            body: create_font(s(15), FONT_WEIGHT_REGULAR),
+            small: create_font(s(12), FONT_WEIGHT_REGULAR),
+            emphasis: create_font(s(13), FONT_WEIGHT_SEMIBOLD),
+        }
+    }
+
+    fn all_valid(&self) -> bool {
+        [
+            self.title,
+            self.subtitle,
+            self.section,
+            self.body,
+            self.small,
+            self.emphasis,
+        ]
+        .iter()
+        .all(|font| !font.is_null())
+    }
+
+    fn delete_all(&mut self) {
+        // SAFETY: each non-null handle is a font created for this context and
+        // is deleted exactly once.
+        unsafe {
+            for font in [
+                &mut self.title,
+                &mut self.subtitle,
+                &mut self.section,
+                &mut self.body,
+                &mut self.small,
+                &mut self.emphasis,
+            ] {
+                if !font.is_null() {
+                    DeleteObject(*font);
+                    *font = ptr::null_mut();
+                }
+            }
+        }
+    }
+}
+
 struct Controls {
+    title: HWND,
+    subtitle: HWND,
+    interval_label: HWND,
     interval_combo: HWND,
     interval_edit: HWND,
+    interval_hint: HWND,
+    duration_label: HWND,
     duration_edit: HWND,
+    duration_hint: HWND,
+    text_label: HWND,
+    text_hint: HWND,
     text_edit: HWND,
     autostart_check: HWND,
+    error_label: HWND,
+    next_label: HWND,
     save_btn: HWND,
     test_btn: HWND,
     pause_btn: HWND,
-    error_label: HWND,
-    next_label: HWND,
 }
 
 impl Controls {
     fn empty() -> Self {
         Self {
+            title: ptr::null_mut(),
+            subtitle: ptr::null_mut(),
+            interval_label: ptr::null_mut(),
             interval_combo: ptr::null_mut(),
             interval_edit: ptr::null_mut(),
+            interval_hint: ptr::null_mut(),
+            duration_label: ptr::null_mut(),
             duration_edit: ptr::null_mut(),
+            duration_hint: ptr::null_mut(),
+            text_label: ptr::null_mut(),
+            text_hint: ptr::null_mut(),
             text_edit: ptr::null_mut(),
             autostart_check: ptr::null_mut(),
+            error_label: ptr::null_mut(),
+            next_label: ptr::null_mut(),
             save_btn: ptr::null_mut(),
             test_btn: ptr::null_mut(),
             pause_btn: ptr::null_mut(),
-            error_label: ptr::null_mut(),
-            next_label: ptr::null_mut(),
         }
     }
 
     fn all_valid(&self) -> bool {
-        !self.interval_combo.is_null()
-            && !self.interval_edit.is_null()
-            && !self.duration_edit.is_null()
-            && !self.text_edit.is_null()
-            && !self.autostart_check.is_null()
-            && !self.save_btn.is_null()
-            && !self.test_btn.is_null()
-            && !self.pause_btn.is_null()
-            && !self.error_label.is_null()
-            && !self.next_label.is_null()
+        [
+            self.title,
+            self.subtitle,
+            self.interval_label,
+            self.interval_combo,
+            self.interval_edit,
+            self.interval_hint,
+            self.duration_label,
+            self.duration_edit,
+            self.duration_hint,
+            self.text_label,
+            self.text_hint,
+            self.text_edit,
+            self.autostart_check,
+            self.error_label,
+            self.next_label,
+            self.save_btn,
+            self.test_btn,
+            self.pause_btn,
+        ]
+        .iter()
+        .all(|control| !control.is_null())
     }
 }
 
 /// State attached to the settings window (`GWLP_USERDATA`).
 struct SettingsCtx {
     controller: HWND,
-    dpi: u32,
+    /// Effective UI scale (DPI scale clamped to the work area).
+    scale: f32,
     controls: Controls,
     fonts: Fonts,
     bg_brush: HBRUSH,
@@ -128,21 +211,9 @@ struct SettingsCtx {
 
 impl Drop for SettingsCtx {
     fn drop(&mut self) {
-        // SAFETY: all handles were created in `on_create` for this window and are owned exclusively
-        // by this context.
+        self.fonts.delete_all();
+        // SAFETY: the brushes were created in `on_create` for this context.
         unsafe {
-            for font in [
-                self.fonts.title,
-                self.fonts.subtitle,
-                self.fonts.section,
-                self.fonts.body,
-                self.fonts.small,
-                self.fonts.emphasis,
-            ] {
-                if !font.is_null() {
-                    DeleteObject(font);
-                }
-            }
             if !self.bg_brush.is_null() {
                 DeleteObject(self.bg_brush);
             }
@@ -153,53 +224,123 @@ impl Drop for SettingsCtx {
     }
 }
 
-/// Creates and shows the settings window centered on the primary monitor's
-/// work area. Returns the new window handle or null on failure.
-pub fn open_settings_window(controller: HWND, hinstance: HINSTANCE) -> HWND {
-    let class = to_wide(SETTINGS_CLASS);
-    let title = to_wide("ClearMind – Einstellungen");
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    let ex_style = WS_EX_CONTROLPARENT;
-
-    let dpi = monitors::enumerate_monitors()
-        .first()
-        .map(|monitor| monitor.dpi)
-        .unwrap_or(96);
-    let scale = dpi as f32 / 96.0;
+fn window_frame_size(scale: f32, style: u32, ex_style: u32) -> (i32, i32) {
     let mut frame = RECT {
         left: 0,
         top: 0,
-        right: (CLIENT_WIDTH as f32 * scale).round() as i32,
-        bottom: (CLIENT_HEIGHT as f32 * scale).round() as i32,
+        right: (CLIENT_WIDTH as f32 * scale).round().max(1.0) as i32,
+        bottom: (CLIENT_HEIGHT as f32 * scale).round().max(1.0) as i32,
     };
     // SAFETY: `frame` is a live RECT initialised with the desired client size.
     unsafe {
         AdjustWindowRectEx(&mut frame, style, 0, ex_style);
     }
-    let width = frame.right - frame.left;
-    let height = frame.bottom - frame.top;
+    (frame.right - frame.left, frame.bottom - frame.top)
+}
 
-    // SAFETY: `work` is a live RECT filled by SystemParametersInfoW.
+/// Shrinks `initial` until the window frame fits into the work area.
+fn fitted_scale(
+    initial: f32,
+    work_width: i32,
+    work_height: i32,
+    frame: impl Fn(f32) -> (i32, i32),
+) -> f32 {
+    let mut scale = initial.max(0.25);
+    if work_width <= 0 || work_height <= 0 {
+        return scale;
+    }
+    for _ in 0..16 {
+        let (width, height) = frame(scale);
+        if width <= work_width && height <= work_height {
+            break;
+        }
+        let fit = (work_width as f32 / width.max(1) as f32)
+            .min(work_height as f32 / height.max(1) as f32);
+        if !fit.is_finite() || fit <= 0.0 {
+            break;
+        }
+        let next = (scale * fit).max(0.25);
+        if (next - scale).abs() < f32::EPSILON {
+            break;
+        }
+        scale = next;
+    }
+    scale
+}
+
+fn effective_scale(dpi: u32, work: &RECT, style: u32, ex_style: u32) -> f32 {
+    fitted_scale(
+        dpi.max(48) as f32 / 96.0,
+        work.right - work.left,
+        work.bottom - work.top,
+        |scale| window_frame_size(scale, style, ex_style),
+    )
+}
+
+fn primary_work_area() -> RECT {
     let mut work = RECT {
         left: 0,
         top: 0,
         right: 0,
         bottom: 0,
     };
+    // SAFETY: `work` is a live RECT filled by SystemParametersInfoW.
     unsafe {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut c_void, 0);
     }
-    let x = work.left + ((work.right - work.left) - width) / 2;
+    work
+}
+
+fn monitor_work_area(monitor: HMONITOR) -> Option<RECT> {
+    // SAFETY: `MONITORINFO` is a plain C struct; zero is a valid starting point.
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    // SAFETY: `monitor` comes from MonitorFromRect/MonitorFromWindow and `info`
+    // is a correctly sized out-pointer for the duration of the call.
+    let ok = unsafe { GetMonitorInfoW(monitor, &mut info) };
+    if ok != 0 {
+        Some(info.rcWork)
+    } else {
+        None
+    }
+}
+
+fn work_area_for_rect(rect: &RECT) -> RECT {
+    // SAFETY: `rect` is a live RECT; MonitorFromRect has no side effects.
+    let monitor = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
+    monitor_work_area(monitor).unwrap_or_else(primary_work_area)
+}
+
+fn work_area_for_window(hwnd: HWND) -> RECT {
+    // SAFETY: `hwnd` is our window; MonitorFromWindow has no side effects.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_work_area(monitor).unwrap_or_else(primary_work_area)
+}
+
+/// Creates and shows the settings window centered on the primary monitor's
+/// work area. Returns the new window handle or null on failure.
+pub fn open_settings_window(controller: HWND, hinstance: HINSTANCE) -> HWND {
+    let class = to_wide(SETTINGS_CLASS);
+    let title = to_wide("ClearMind – Einstellungen");
+
+    let dpi = monitors::enumerate_monitors()
+        .first()
+        .map(|monitor| monitor.dpi)
+        .unwrap_or(96);
+    let work = primary_work_area();
+    let scale = effective_scale(dpi, &work, SETTINGS_STYLE, SETTINGS_EX_STYLE);
+    let (width, height) = window_frame_size(scale, SETTINGS_STYLE, SETTINGS_EX_STYLE);
+    let x = work.left + ((work.right - work.left) - width).max(0) / 2;
     let y = work.top + ((work.bottom - work.top) - height).max(0) / 2;
 
     // SAFETY: class name and title are NUL-terminated buffers alive for the call; `controller` is
     // passed as lpCreateParams and only stored. The window is owned by the calling (UI) thread.
     let hwnd = unsafe {
         CreateWindowExW(
-            ex_style,
+            SETTINGS_EX_STYLE,
             class.as_ptr(),
             title.as_ptr(),
-            style,
+            SETTINGS_STYLE,
             x,
             y,
             width,
@@ -335,6 +476,10 @@ pub unsafe extern "system" fn settings_proc(
             }
             0
         }
+        WM_DPICHANGED => {
+            on_dpi_changed(hwnd, ctx, lparam);
+            0
+        }
         _ => {
             // SAFETY: default processing for all unhandled messages.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -350,23 +495,16 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     // SAFETY: hwnd is the window currently being created on this thread.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let dpi = if dpi == 0 { 96 } else { dpi };
-    let scale = dpi as f32 / 96.0;
-    let s = |value: i32| -> i32 { (value as f32 * scale).round() as i32 };
+    let work = work_area_for_window(hwnd);
+    let scale = effective_scale(dpi, &work, SETTINGS_STYLE, SETTINGS_EX_STYLE);
 
     // SAFETY: font/brush creation only allocates GDI objects; they are owned
     // by the context and deleted in its Drop implementation.
     let ctx = Box::new(SettingsCtx {
         controller,
-        dpi,
+        scale,
         controls: Controls::empty(),
-        fonts: Fonts {
-            title: create_font(s(30), FONT_WEIGHT_SEMIBOLD),
-            subtitle: create_font(s(13), FONT_WEIGHT_REGULAR),
-            section: create_font(s(14), FONT_WEIGHT_SEMIBOLD),
-            body: create_font(s(15), FONT_WEIGHT_REGULAR),
-            small: create_font(s(12), FONT_WEIGHT_REGULAR),
-            emphasis: create_font(s(13), FONT_WEIGHT_SEMIBOLD),
-        },
+        fonts: Fonts::create(scale),
         bg_brush: unsafe { CreateSolidBrush(BG) },
         input_brush: unsafe { CreateSolidBrush(WHITE) },
     });
@@ -376,17 +514,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     // it stays alive until WM_NCDESTROY, which also runs if WM_CREATE fails.
     let ctx = unsafe { &mut *ctx_ptr };
 
-    let fonts_ok = [
-        ctx.fonts.title,
-        ctx.fonts.subtitle,
-        ctx.fonts.section,
-        ctx.fonts.body,
-        ctx.fonts.small,
-        ctx.fonts.emphasis,
-    ]
-    .iter()
-    .all(|font| !font.is_null());
-    if !fonts_ok || ctx.bg_brush.is_null() || ctx.input_brush.is_null() {
+    if !ctx.fonts.all_valid() || ctx.bg_brush.is_null() || ctx.input_brush.is_null() {
         return -1;
     }
 
@@ -398,7 +526,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         0,
         hwnd,
         0,
-        (s(36), s(34), s(320), s(42)),
+        (0, 0, 0, 0),
     );
     let subtitle = create_child(
         hinstance,
@@ -408,7 +536,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         0,
         hwnd,
         0,
-        (s(36), s(78), s(320), s(20)),
+        (0, 0, 0, 0),
     );
     let interval_label = create_child(
         hinstance,
@@ -418,7 +546,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         0,
         hwnd,
         0,
-        (s(36), s(122), s(320), s(20)),
+        (0, 0, 0, 0),
     );
     let combo = create_child(
         hinstance,
@@ -428,7 +556,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP,
         hwnd,
         ID_INTERVAL_COMBO,
-        (s(36), s(148), s(220), s(240)),
+        (0, 0, 0, 0),
     );
     let interval_edit = create_child(
         hinstance,
@@ -438,7 +566,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         ES_NUMBER as u32 | ES_AUTOHSCROLL as u32 | WS_TABSTOP,
         hwnd,
         ID_INTERVAL_EDIT,
-        (s(270), s(148), s(80), s(30)),
+        (0, 0, 0, 0),
     );
     let interval_hint = create_child(
         hinstance,
@@ -448,7 +576,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         0,
         hwnd,
         0,
-        (s(358), s(154), s(200), s(20)),
+        (0, 0, 0, 0),
     );
     let duration_label = create_child(
         hinstance,
@@ -458,7 +586,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         0,
         hwnd,
         0,
-        (s(36), s(212), s(400), s(20)),
+        (0, 0, 0, 0),
     );
     let duration_edit = create_child(
         hinstance,
@@ -468,7 +596,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         ES_NUMBER as u32 | ES_AUTOHSCROLL as u32 | WS_TABSTOP,
         hwnd,
         ID_DURATION_EDIT,
-        (s(36), s(238), s(80), s(30)),
+        (0, 0, 0, 0),
     );
     let duration_hint = create_child(
         hinstance,
@@ -478,7 +606,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         0,
         hwnd,
         0,
-        (s(124), s(244), s(220), s(20)),
+        (0, 0, 0, 0),
     );
     let text_label = create_child(
         hinstance,
@@ -488,7 +616,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         0,
         hwnd,
         0,
-        (s(36), s(302), s(300), s(20)),
+        (0, 0, 0, 0),
     );
     let text_hint = create_child(
         hinstance,
@@ -498,7 +626,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         SS_RIGHT,
         hwnd,
         0,
-        (s(384), s(304), s(200), s(18)),
+        (0, 0, 0, 0),
     );
     let text_edit = create_child(
         hinstance,
@@ -512,7 +640,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
             | WS_TABSTOP,
         hwnd,
         ID_TEXT_EDIT,
-        (s(36), s(328), s(548), s(130)),
+        (0, 0, 0, 0),
     );
     let autostart_check = create_child(
         hinstance,
@@ -522,7 +650,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         hwnd,
         ID_AUTOSTART_CHECK,
-        (s(36), s(478), s(400), s(24)),
+        (0, 0, 0, 0),
     );
     let error_label = create_child(
         hinstance,
@@ -532,7 +660,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         0,
         hwnd,
         ID_ERROR_LABEL,
-        (s(36), s(512), s(548), s(22)),
+        (0, 0, 0, 0),
     );
     let next_label = create_child(
         hinstance,
@@ -542,7 +670,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         0,
         hwnd,
         ID_NEXT_LABEL,
-        (s(36), s(538), s(548), s(22)),
+        (0, 0, 0, 0),
     );
     let save_btn = create_child(
         hinstance,
@@ -552,7 +680,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         BS_OWNERDRAW as u32 | WS_TABSTOP,
         hwnd,
         ID_SAVE_BUTTON,
-        (s(36), s(576), s(170), s(42)),
+        (0, 0, 0, 0),
     );
     let test_btn = create_child(
         hinstance,
@@ -562,7 +690,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         BS_OWNERDRAW as u32 | WS_TABSTOP,
         hwnd,
         ID_TEST_BUTTON,
-        (s(216), s(576), s(170), s(42)),
+        (0, 0, 0, 0),
     );
     let pause_btn = create_child(
         hinstance,
@@ -572,63 +700,34 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         BS_OWNERDRAW as u32 | WS_TABSTOP,
         hwnd,
         ID_PAUSE_BUTTON,
-        (s(396), s(576), s(188), s(42)),
+        (0, 0, 0, 0),
     );
 
     ctx.controls = Controls {
+        title,
+        subtitle,
+        interval_label,
         interval_combo: combo,
         interval_edit,
+        interval_hint,
+        duration_label,
         duration_edit,
+        duration_hint,
+        text_label,
+        text_hint,
         text_edit,
         autostart_check,
+        error_label,
+        next_label,
         save_btn,
         test_btn,
         pause_btn,
-        error_label,
-        next_label,
     };
     if !ctx.controls.all_valid() {
         return -1;
     }
-
-    // Fonts for all text-bearing controls.
-    let plain_controls = [
-        (title, ctx.fonts.title),
-        (subtitle, ctx.fonts.subtitle),
-        (interval_label, ctx.fonts.section),
-        (interval_hint, ctx.fonts.small),
-        (duration_label, ctx.fonts.section),
-        (duration_hint, ctx.fonts.small),
-        (text_label, ctx.fonts.section),
-        (text_hint, ctx.fonts.small),
-        (error_label, ctx.fonts.emphasis),
-        (next_label, ctx.fonts.body),
-    ];
-    for (control, font) in plain_controls {
-        if !control.is_null() {
-            // SAFETY: `control` is a child control of this window and `font` is a valid font owned
-            // by the context (deleted in Drop after the window is destroyed).
-            unsafe {
-                SendMessageW(control, WM_SETFONT, font as usize, 1);
-            }
-        }
-    }
-    let body_controls = [
-        combo,
-        interval_edit,
-        duration_edit,
-        text_edit,
-        autostart_check,
-        save_btn,
-        test_btn,
-        pause_btn,
-    ];
-    for control in body_controls {
-        // SAFETY: as above.
-        unsafe {
-            SendMessageW(control, WM_SETFONT, ctx.fonts.body as usize, 1);
-        }
-    }
+    apply_fonts(ctx);
+    layout_controls(ctx);
 
     // Populate the interval preset list.
     for preset in INTERVAL_PRESETS_MINUTES {
@@ -665,6 +764,114 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     // (Windows removes the timer automatically).
     win32::set_timer(hwnd, TIMER_REFRESH, REFRESH_INTERVAL_MS);
     0
+}
+
+fn apply_fonts(ctx: &SettingsCtx) {
+    let c = &ctx.controls;
+    let styled: [(HWND, HFONT); 18] = [
+        (c.title, ctx.fonts.title),
+        (c.subtitle, ctx.fonts.subtitle),
+        (c.interval_label, ctx.fonts.section),
+        (c.interval_hint, ctx.fonts.small),
+        (c.duration_label, ctx.fonts.section),
+        (c.duration_hint, ctx.fonts.small),
+        (c.text_label, ctx.fonts.section),
+        (c.text_hint, ctx.fonts.small),
+        (c.error_label, ctx.fonts.emphasis),
+        (c.next_label, ctx.fonts.body),
+        (c.interval_combo, ctx.fonts.body),
+        (c.interval_edit, ctx.fonts.body),
+        (c.duration_edit, ctx.fonts.body),
+        (c.text_edit, ctx.fonts.body),
+        (c.autostart_check, ctx.fonts.body),
+        (c.save_btn, ctx.fonts.body),
+        (c.test_btn, ctx.fonts.body),
+        (c.pause_btn, ctx.fonts.body),
+    ];
+    for (control, font) in styled {
+        if !control.is_null() {
+            // SAFETY: `control` belongs to this window and `font` is a valid
+            // font owned by the context.
+            unsafe {
+                SendMessageW(control, WM_SETFONT, font as usize, 1);
+            }
+        }
+    }
+}
+
+fn layout_controls(ctx: &SettingsCtx) {
+    let s = |value: i32| -> i32 { (value as f32 * ctx.scale).round() as i32 };
+    let c = &ctx.controls;
+    let layout: [(HWND, i32, i32, i32, i32); 18] = [
+        (c.title, 36, 34, 320, 42),
+        (c.subtitle, 36, 78, 320, 20),
+        (c.interval_label, 36, 122, 320, 20),
+        (c.interval_combo, 36, 148, 220, 240),
+        (c.interval_edit, 270, 148, 80, 30),
+        (c.interval_hint, 358, 154, 200, 20),
+        (c.duration_label, 36, 212, 400, 20),
+        (c.duration_edit, 36, 238, 80, 30),
+        (c.duration_hint, 124, 244, 220, 20),
+        (c.text_label, 36, 302, 300, 20),
+        (c.text_hint, 384, 304, 200, 18),
+        (c.text_edit, 36, 328, 548, 130),
+        (c.autostart_check, 36, 478, 400, 24),
+        (c.error_label, 36, 512, 548, 22),
+        (c.next_label, 36, 538, 548, 22),
+        (c.save_btn, 36, 576, 170, 42),
+        (c.test_btn, 216, 576, 170, 42),
+        (c.pause_btn, 396, 576, 188, 42),
+    ];
+    for (control, x, y, width, height) in layout {
+        if !control.is_null() {
+            // SAFETY: `control` is a child of the settings window.
+            unsafe {
+                MoveWindow(control, s(x), s(y), s(width), s(height), 1);
+            }
+        }
+    }
+}
+
+fn on_dpi_changed(hwnd: HWND, ctx: &mut SettingsCtx, lparam: LPARAM) {
+    if lparam == 0 {
+        return;
+    }
+    // SAFETY: for WM_DPICHANGED lParam points to the suggested window RECT.
+    let suggested = unsafe { *(lparam as *const RECT) };
+    // SAFETY: hwnd is the settings window currently handling the message.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let work = work_area_for_rect(&suggested);
+    let scale = effective_scale(dpi, &work, SETTINGS_STYLE, SETTINGS_EX_STYLE);
+    let (width, height) = window_frame_size(scale, SETTINGS_STYLE, SETTINGS_EX_STYLE);
+    let max_x = (work.right - width).max(work.left);
+    let max_y = (work.bottom - height).max(work.top);
+    let x = suggested.left.clamp(work.left, max_x);
+    let y = suggested.top.clamp(work.top, max_y);
+    // SAFETY: `hwnd` is our top-level window; size and position are valid for
+    // the new monitor and work area.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    if (ctx.scale - scale).abs() > f32::EPSILON {
+        ctx.scale = scale;
+        ctx.fonts.delete_all();
+        ctx.fonts = Fonts::create(scale);
+    }
+    apply_fonts(ctx);
+    layout_controls(ctx);
+    // SAFETY: `hwnd` is our window; repaint with the new layout.
+    unsafe {
+        InvalidateRect(hwnd, ptr::null(), 1);
+    }
 }
 
 /// Creates one child control of the settings window.
@@ -711,8 +918,7 @@ fn paint_accent_bar(hwnd: HWND, ctx: &SettingsCtx) {
         if hdc.is_null() {
             return;
         }
-        let scale = ctx.dpi as f32 / 96.0;
-        let s = |value: i32| -> i32 { (value as f32 * scale).round() as i32 };
+        let s = |value: i32| -> i32 { (value as f32 * ctx.scale).round() as i32 };
         let brush = CreateSolidBrush(ACCENT);
         if !brush.is_null() {
             let previous_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
@@ -980,4 +1186,26 @@ fn toggle_pause(ctx: &SettingsCtx) {
         );
     }
     refresh_status(ctx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fitted_scale_shrinks_window_to_work_area() {
+        // Logical frame includes chrome; at 175 % a 648 px client is ~1134 px
+        // tall plus caption, which does not fit a 1080p work area.
+        let frame = |scale: f32| -> (i32, i32) {
+            let width = (620.0 * scale).round() as i32 + 16;
+            let height = (648.0 * scale).round() as i32 + 39;
+            (width, height)
+        };
+        let scale = fitted_scale(175.0 / 96.0, 1920, 1050, frame);
+        let (width, height) = frame(scale);
+        assert!(width <= 1920, "width {width}");
+        assert!(height <= 1050, "height {height}");
+        assert!(scale < 175.0 / 96.0);
+        assert!((fitted_scale(1.0, 1920, 1050, frame) - 1.0).abs() < f32::EPSILON);
+    }
 }
