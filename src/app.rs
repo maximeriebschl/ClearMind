@@ -1,10 +1,5 @@
 //! Application entry point and Win32 message plumbing.
-//!
-//! ClearMind runs on a single UI thread with a single message loop. A hidden
-//! top-level "controller" window owns the reminder timer, the overlay session,
-//! the tray icon and the session/power notifications. All domain decisions
-//! live in [`crate::state::AppCore`]; this module only translates between
-//! Win32 messages and core events.
+//! All domain decisions live in `state::AppCore`.
 
 use std::ffi::c_void;
 use std::io;
@@ -98,10 +93,8 @@ struct App {
 /// The code below therefore performs every re-entrant call with the borrow
 /// released, using separate short borrows before and after.
 unsafe fn app_mut<'a>(hwnd: HWND) -> Option<&'a mut App> {
-    // SAFETY: `GWLP_USERDATA` of the controller window holds the pointer to
-    // the `Box<App>` created in `run`; it is valid from WM_NCCREATE until the
-    // window is destroyed (cleared in WM_NCDESTROY). ClearMind is
-    // single-threaded, so no concurrent access exists.
+    // SAFETY: `GWLP_USERDATA` of the controller window holds the pointer to the `Box<App>` created
+    // in `run`.
     unsafe { win32::user_data::<App>(hwnd).as_mut() }
 }
 
@@ -128,11 +121,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     register_window_classes(hinstance, icon)?;
 
     let config_path = config::config_path();
-    let (settings, load_status) = match config_path.as_deref() {
+    let (settings, _) = match config_path.as_deref() {
         Some(path) => config::load_from(path),
         None => (Settings::default(), LoadStatus::Unreadable),
     };
-    let _ = load_status;
     // Reconcile the Run key with the saved preference. `sync` writes only when
     // the stored command differs from the current executable path.
     let _ = startup::sync(settings.start_with_windows);
@@ -150,9 +142,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let class = win32::to_wide(CONTROLLER_CLASS);
     let title = win32::to_wide("ClearMind");
-    // SAFETY: class and title are NUL-terminated buffers alive during the
-    // call. `app_ptr` is passed as lpCreateParams; the window procedure stores
-    // it in GWLP_USERDATA during WM_NCCREATE. The Box keeps its address.
+    // SAFETY: class and title are NUL-terminated buffers alive during the call. `app_ptr` is passed
+    // as lpCreateParams; the window procedure stores it in GWLP_USERDATA during WM_NCCREATE.
     let controller = unsafe {
         CreateWindowExW(
             0,
@@ -200,9 +191,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: MSG is a plain C struct for which all-zero is a valid value.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
-        // SAFETY: `msg` is a valid out-pointer. GetMessageW blocks until a
-        // message for this thread arrives and returns 0 for WM_QUIT, -1 on
-        // error.
+        // SAFETY: `msg` is a valid out-pointer. GetMessageW blocks until a message for this thread
+        // arrives and returns 0 for WM_QUIT, -1 on error.
         let result = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
         if result == -1 || result == 0 {
             break;
@@ -256,9 +246,8 @@ pub fn report_fatal_error(message: &str) {
 }
 
 fn load_app_icon(hinstance: HINSTANCE) -> HICON {
-    // SAFETY: resource id 1 (embedded icon group). Integer resource ids below
-    // 0x10000 are passed as MAKEINTRESOURCE-style pointers and are not
-    // dereferenced by Windows.
+    // SAFETY: resource id 1 (embedded icon group). Integer resource ids below 0x10000 are passed as
+    // MAKEINTRESOURCE-style pointers and are not dereferenced by Windows.
     let icon = unsafe { LoadIconW(hinstance, 1 as *const u16) };
     if icon.is_null() {
         // SAFETY: falls back to the shared system application icon.
@@ -302,9 +291,8 @@ fn register_window_classes(hinstance: HINSTANCE, icon: HICON) -> Result<(), io::
             lpszClassName: wide.as_ptr(),
             hIconSm: class_icon,
         };
-        // SAFETY: `class` is fully initialised with cbSize set and
-        // `lpszClassName` points to a NUL-terminated buffer alive during the
-        // call. Windows copies the class information.
+        // SAFETY: `class` is fully initialised with cbSize set and `lpszClassName` points to a
+        // NUL-terminated buffer alive during the call. Windows copies the class information.
         let atom = unsafe { RegisterClassExW(&class) };
         if atom == 0 {
             // SAFETY: reads the last error of the failed RegisterClassExW call.
@@ -622,9 +610,7 @@ impl App {
 
     fn broadcast_remaining(&self, seconds: u64) {
         for &hwnd in &self.overlay_windows {
-            // SAFETY: each handle is a live overlay window of this thread. The
-            // overlay procedure only updates its countdown rect and never
-            // calls back into the controller synchronously.
+            // SAFETY: each handle is a live overlay window of this thread.
             unsafe {
                 SendMessageW(hwnd, messages::OVERLAY_REMAINING, seconds as WPARAM, 0);
             }
@@ -658,7 +644,6 @@ impl App {
             };
             monitors.push(MonitorInfo {
                 rect,
-                work_rect: rect,
                 is_primary: true,
                 dpi: 96,
             });
@@ -847,9 +832,8 @@ impl App {
         let settings_hwnd = self.settings_hwnd;
         self.settings_hwnd = ptr::null_mut();
         if !settings_hwnd.is_null() && unsafe { IsWindow(settings_hwnd) } != 0 {
-            // SAFETY: destroying our own settings window; its WM_NCDESTROY
-            // drops the context and posts SETTINGS_CLOSED (ignored while
-            // shutting down). No borrow of App is taken re-entrantly.
+            // SAFETY: destroying our own settings window; its WM_NCDESTROY drops the context and
+            // posts SETTINGS_CLOSED (ignored while shutting down).
             unsafe {
                 DestroyWindow(settings_hwnd);
             }

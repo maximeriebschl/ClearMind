@@ -1,9 +1,4 @@
-//! Hold-to-confirm logic for the space bar.
-//!
-//! The overlay keeps the space bar held for [`HOLD_DURATION`] (10 seconds) to
-//! dismiss the reminder. This module contains the timing state machine without
-//! any Win32 dependency. Key events are only ever delivered to the focused
-//! overlay window; there is no global keyboard hook and no key is stored.
+//! Pure hold-to-confirm timing for the space bar (10 s hold).
 
 use std::time::{Duration, Instant};
 

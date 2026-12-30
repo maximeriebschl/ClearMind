@@ -1,10 +1,4 @@
-//! Native fullscreen overlay windows – one borderless topmost window per
-//! monitor.
-//!
-//! The primary overlay receives keyboard focus and handles the space bar hold
-//! directly in its window procedure. Secondary overlays are created with
-//! `WS_EX_NOACTIVATE` so they never steal focus. Everything runs on the single
-//! UI thread and the single message loop.
+//! Borderless topmost overlay windows, one per monitor.
 
 // `HINSTANCE` is an opaque handle passed back to Win32, never dereferenced by
 // Rust.
@@ -103,11 +97,7 @@ pub fn create_overlay_windows(
             has_layout: false,
         });
         let ctx_ptr = Box::into_raw(ctx);
-        // SAFETY: the class name and title are NUL-terminated UTF-16 buffers
-        // alive during the call; `ctx_ptr` is a valid heap pointer passed as
-        // lpCreateParams and stored in GWLP_USERDATA during WM_NCCREATE. The
-        // new window is owned by this thread, so all messages go through
-        // `overlay_proc` on this thread.
+        // SAFETY: the class name and title are NUL-terminated UTF-16 buffers alive during the call.
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
@@ -160,9 +150,7 @@ pub fn create_overlay_windows(
         if !is_primary {
             continue;
         }
-        // SAFETY: valid window handle; SWP_SHOWWINDOW shows it topmost. The
-        // window was not created with WS_VISIBLE, so Windows does not try to
-        // activate it before SetForegroundWindow is called.
+        // SAFETY: valid window handle; SWP_SHOWWINDOW shows it topmost.
         unsafe {
             SetWindowPos(
                 hwnd,
@@ -186,9 +174,8 @@ pub fn create_overlay_windows(
 /// Destroys all overlay windows created for one reminder.
 pub fn destroy_overlay_windows(windows: &[HWND]) {
     for &hwnd in windows {
-        // SAFETY: `hwnd` is an overlay window owned by this thread; destroying
-        // it triggers WM_NCDESTROY which frees its `OverlayCtx` box and kills
-        // the progress timer.
+        // SAFETY: `hwnd` is an overlay window owned by this thread; destroying it triggers
+        // WM_NCDESTROY which frees its `OverlayCtx` box and kills the progress timer.
         unsafe {
             DestroyWindow(hwnd);
         }
@@ -209,9 +196,8 @@ pub unsafe extern "system" fn overlay_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        // SAFETY: during WM_NCCREATE `lParam` is a valid pointer to the
-        // CREATESTRUCTW of this CreateWindowExW call; `lpCreateParams` is the
-        // `Box<OverlayCtx>` pointer we passed in.
+        // SAFETY: during WM_NCCREATE `lParam` is a valid pointer to the CREATESTRUCTW of this
+        // CreateWindowExW call; `lpCreateParams` is the `Box<OverlayCtx>` pointer we passed in.
         let create = lparam as *const CREATESTRUCTW;
         let ctx = unsafe { (*create).lpCreateParams };
         win32::set_user_data(hwnd, ctx);
@@ -236,10 +222,7 @@ pub unsafe extern "system" fn overlay_proc(
         // SAFETY: no context yet (messages sent before WM_NCCREATE).
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    // SAFETY: `ctx_ptr` is the live box stored at WM_NCCREATE. Only this
-    // window's procedure on the UI thread accesses it, and no call inside the
-    // match re-enters the overlay procedure (messages to the controller use
-    // PostMessageW or are sent to a different window).
+    // SAFETY: `ctx_ptr` is the live box stored at WM_NCCREATE.
     let ctx = unsafe { &mut *ctx_ptr };
 
     match msg {

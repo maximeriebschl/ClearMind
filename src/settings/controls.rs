@@ -1,5 +1,4 @@
-//! Control identifiers and owner-draw button rendering for the settings
-//! window.
+//! Control identifiers and owner-draw button rendering.
 
 use windows_sys::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect, InflateRect,
@@ -29,10 +28,8 @@ pub const ID_NEXT_LABEL: i32 = 110;
 /// buttons use a light surface with an accent border. Pressed, focused and
 /// disabled states are represented without animation.
 pub fn draw_button(dis: &DRAWITEMSTRUCT) {
-    // SAFETY: `dis.hDC` is a device context supplied by Windows for the
-    // duration of WM_DRAWITEM; all GDI objects created here are restored and
-    // deleted before returning. `dis.hwndItem` is the button control of this
-    // process and `dis.rcItem` its bounding rectangle.
+    // SAFETY: `dis.hDC` is a device context supplied by Windows for the duration of WM_DRAWITEM;
+    // all GDI objects created here are restored and deleted before returning.
     unsafe {
         let pressed = dis.itemState & ODS_SELECTED != 0;
         let disabled = dis.itemState & ODS_DISABLED != 0;

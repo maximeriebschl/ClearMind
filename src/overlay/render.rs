@@ -1,11 +1,4 @@
-//! GDI rendering of the fullscreen overlay.
-//!
-//! The design is intentionally static: a light background, one centred
-//! reminder text, a hint line, a thin progress bar that is only shown while
-//! the space bar is held, a subtle auto-close hint and a countdown. There are
-//! no animations. The layout is computed
-//! separately ([`OverlayLayout`]) and the actual drawing happens in
-//! [`paint_overlay`] using plain GDI.
+//! GDI rendering and layout of the fullscreen overlay.
 
 // `HDC` is an opaque GDI handle validated by Windows; Rust never dereferences it.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -162,10 +155,8 @@ pub fn paint_overlay(hdc: HDC, view: &OverlayView<'_>) -> Option<OverlayLayout> 
     let scale = view.dpi.max(48) as f32 / 96.0;
     let px = |value: f32| -> i32 { (value * scale).round().max(1.0) as i32 };
 
-    // SAFETY: `hdc` is a valid device context supplied by the caller (the
-    // overlay's WM_PAINT handler). Every GDI object created below is deleted
-    // before returning and every selected object is restored. The wide string
-    // buffers stay alive for the duration of each DrawTextW call.
+    // SAFETY: `hdc` is a valid device context supplied by the caller (the overlay's WM_PAINT
+    // handler).
     unsafe {
         let bg_brush = CreateSolidBrush(BG);
         let accent_brush = CreateSolidBrush(ACCENT);

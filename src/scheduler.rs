@@ -1,9 +1,4 @@
-//! Pure reminder scheduling logic.
-//!
-//! The scheduler never touches Win32. It only tracks *when* a reminder is due;
-//! the application layer turns [`ReminderScheduler::time_until_due`] into a
-//! single-shot `SetTimer` and reports back when the timer fired, when the
-//! overlay was shown and when it was closed again.
+//! Pure reminder scheduling logic; no Win32 dependencies.
 
 use std::time::{Duration, Instant};
 

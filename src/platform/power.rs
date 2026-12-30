@@ -1,8 +1,4 @@
-//! Suspend / resume notifications.
-//!
-//! A top-level window receives `WM_POWERBROADCAST` without any registration or
-//! extra API call. ClearMind does not call `SetThreadExecutionState` and does
-//! not prevent the system from sleeping.
+//! Suspend / resume notifications via `WM_POWERBROADCAST`.
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WM_POWERBROADCAST,

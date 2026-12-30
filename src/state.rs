@@ -1,10 +1,4 @@
-//! Platform-independent application state.
-//!
-//! [`AppCore`] combines the persisted [`Settings`] with the
-//! [`ReminderScheduler`] and models every event the Win32 layer can observe:
-//! timer fired, overlay tick, hold-to-dismiss, session lock/unlock, power
-//! resume and settings changes. Keeping this logic free of Win32 handles makes
-//! it fully testable.
+//! Platform-independent application state and overlay scheduling.
 
 use std::time::{Duration, Instant};
 

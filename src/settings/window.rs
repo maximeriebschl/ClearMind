@@ -1,9 +1,4 @@
 //! Native Win32 settings window.
-//!
-//! The window is created on demand when the user opens it from the tray or
-//! starts a second instance. Closing it only destroys the window; ClearMind
-//! keeps running in the background. While the window is visible a 1-second
-//! timer refreshes the "next reminder" label; the timer dies with the window.
 
 // `HINSTANCE` is an opaque handle passed back to Win32, never dereferenced by
 // Rust.
@@ -133,9 +128,8 @@ struct SettingsCtx {
 
 impl Drop for SettingsCtx {
     fn drop(&mut self) {
-        // SAFETY: all handles were created in `on_create` for this window and
-        // are owned exclusively by this context; none is selected into a DC
-        // at this point (WM_NCDESTROY runs after all painting finished).
+        // SAFETY: all handles were created in `on_create` for this window and are owned exclusively
+        // by this context.
         unsafe {
             for font in [
                 self.fonts.title,
@@ -198,9 +192,8 @@ pub fn open_settings_window(controller: HWND, hinstance: HINSTANCE) -> HWND {
     let x = work.left + ((work.right - work.left) - width) / 2;
     let y = work.top + ((work.bottom - work.top) - height).max(0) / 2;
 
-    // SAFETY: class name and title are NUL-terminated buffers alive for the
-    // call; `controller` is passed as lpCreateParams and only stored. The
-    // window is owned by the calling (UI) thread.
+    // SAFETY: class name and title are NUL-terminated buffers alive for the call; `controller` is
+    // passed as lpCreateParams and only stored. The window is owned by the calling (UI) thread.
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
@@ -272,9 +265,7 @@ pub unsafe extern "system" fn settings_proc(
         // SAFETY: window not fully initialised; default handling.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    // SAFETY: `ctx_ptr` is the live box stored in GWLP_USERDATA. Only this
-    // thread accesses it. Calls made while `ctx` is borrowed (SendMessageW to
-    // the controller, GDI calls) never re-enter this window procedure.
+    // SAFETY: `ctx_ptr` is the live box stored in GWLP_USERDATA. Only this thread accesses it.
     let ctx = unsafe { &mut *ctx_ptr };
 
     match msg {
@@ -322,9 +313,8 @@ pub unsafe extern "system" fn settings_proc(
         }
         WM_DRAWITEM => {
             if lparam != 0 {
-                // SAFETY: for WM_DRAWITEM lParam is a valid DRAWITEMSTRUCT
-                // pointer for the duration of the message; it belongs to one
-                // of our owner-draw buttons.
+                // SAFETY: for WM_DRAWITEM lParam is a valid DRAWITEMSTRUCT pointer for the duration
+                // of the message; it belongs to one of our owner-draw buttons.
                 let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
                 if dis.CtlType == ODT_BUTTON {
                     controls::draw_button(dis);
@@ -616,9 +606,8 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     ];
     for (control, font) in plain_controls {
         if !control.is_null() {
-            // SAFETY: `control` is a child control of this window and `font`
-            // is a valid font owned by the context (deleted in Drop after the
-            // window is destroyed).
+            // SAFETY: `control` is a child control of this window and `font` is a valid font owned
+            // by the context (deleted in Drop after the window is destroyed).
             unsafe {
                 SendMessageW(control, WM_SETFONT, font as usize, 1);
             }
@@ -692,9 +681,8 @@ fn create_child(
 ) -> HWND {
     let class_w = to_wide(class);
     let text_w = to_wide(text);
-    // SAFETY: class and text are NUL-terminated buffers alive for the call;
-    // `parent` is the window currently being created on this thread, so the
-    // new child window belongs to the same thread.
+    // SAFETY: class and text are NUL-terminated buffers alive for the call; `parent` is the window
+    // currently being created on this thread, so the new child window belongs to the same thread.
     unsafe {
         CreateWindowExW(
             ex_style,

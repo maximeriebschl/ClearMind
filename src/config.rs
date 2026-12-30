@@ -1,8 +1,4 @@
-//! Persistent application settings.
-//!
-//! Settings live in `%APPDATA%\ClearMind\settings.json`. The module is free of
-//! Win32 dependencies so that it can be exercised by integration tests on any
-//! Windows host.
+//! Persistent settings in `%APPDATA%\ClearMind\settings.json`; no Win32 dependencies.
 
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;

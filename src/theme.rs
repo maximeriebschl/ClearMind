@@ -1,5 +1,4 @@
-//! ClearMind colour palette and small colour helpers shared by overlay and
-//! settings window.
+//! ClearMind colour palette and small colour helpers.
 
 use windows_sys::Win32::Foundation::COLORREF;
 
