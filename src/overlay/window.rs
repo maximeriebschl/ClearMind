@@ -55,6 +55,7 @@ pub fn create_overlay_windows(
     hinstance: HINSTANCE,
     monitors: &[MonitorInfo],
     plan: &OverlayPlan,
+    remaining_secs: u64,
 ) -> Vec<HWND> {
     if monitors.is_empty() {
         return Vec::new();
@@ -75,7 +76,7 @@ pub fn create_overlay_windows(
             controller,
             dpi: monitor.dpi,
             overlay_has_focus: false,
-            remaining_secs: plan.duration.as_secs(),
+            remaining_secs,
             text: plan.text.clone(),
             hold: HoldTracker::new(),
             hold_timer_active: false,

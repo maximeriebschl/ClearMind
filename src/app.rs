@@ -15,14 +15,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
     SetForegroundWindow, ShowWindow, TranslateMessage, CREATESTRUCTW, HICON, IDC_ARROW,
     IDI_APPLICATION, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MSG, SW_RESTORE, SW_SHOW, WM_CLOSE,
-    WM_DESTROY, WM_ENDSESSION, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_TIMER,
-    WNDCLASSEXW, WS_OVERLAPPED,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION,
+    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::config::{self, LoadStatus, SaveError, Settings};
 use crate::monitors::{self, MonitorInfo, Rect};
 use crate::overlay;
 use crate::platform::{power, session, win32};
+use crate::scheduler::countdown_seconds;
 use crate::settings;
 use crate::single_instance::{self, SingleInstance};
 use crate::startup;
@@ -86,6 +87,8 @@ struct App {
     overlay_windows: Vec<HWND>,
     /// Whole seconds last sent to the overlays, to skip unchanged updates.
     last_overlay_seconds: Option<u64>,
+    /// Plan of the currently shown overlay, used to rebuild it on display changes.
+    active_overlay_plan: Option<OverlayPlan>,
     settings_hwnd: HWND,
     taskbar_created_msg: u32,
     shutting_down: bool,
@@ -462,6 +465,12 @@ unsafe extern "system" fn controller_proc(
             }
             1
         }
+        WM_DISPLAYCHANGE => {
+            if let Some(app) = unsafe { app_mut(hwnd) } {
+                app.on_display_change();
+            }
+            0
+        }
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION => {
             if wparam != 0 {
@@ -564,6 +573,7 @@ impl App {
             saved,
             overlay_windows: Vec::new(),
             last_overlay_seconds: None,
+            active_overlay_plan: None,
             settings_hwnd: ptr::null_mut(),
             taskbar_created_msg,
             shutting_down: false,
@@ -681,6 +691,16 @@ impl App {
     /// Creates the overlay windows for `plan`. On failure the overlay state is
     /// dismissed so no stale "overlay active" state can block reminders.
     fn show_overlay(&mut self, plan: OverlayPlan, now: Instant) -> bool {
+        let remaining_secs = plan.duration.as_secs();
+        self.create_overlay_windows_for(&plan, now, remaining_secs)
+    }
+
+    fn create_overlay_windows_for(
+        &mut self,
+        plan: &OverlayPlan,
+        now: Instant,
+        remaining_secs: u64,
+    ) -> bool {
         let mut monitors = monitors::enumerate_monitors();
         if monitors.is_empty() {
             // Defensive fallback; a normal interactive desktop always reports
@@ -713,14 +733,16 @@ impl App {
             self.controller,
             self.hinstance,
             &monitors,
-            &plan,
+            plan,
+            remaining_secs,
         );
         if windows.is_empty() {
             self.core.dismiss_overlay(now);
             return false;
         }
         self.overlay_windows = windows;
-        self.last_overlay_seconds = Some(plan.duration.as_secs());
+        self.last_overlay_seconds = Some(remaining_secs);
+        self.active_overlay_plan = Some(plan.clone());
         self.refresh_overlay_focus();
         win32::set_timer(
             self.controller,
@@ -733,8 +755,36 @@ impl App {
     fn close_overlay_windows(&mut self) {
         win32::kill_timer(self.controller, TIMER_OVERLAY_COUNTDOWN);
         self.last_overlay_seconds = None;
+        self.active_overlay_plan = None;
         let windows = std::mem::take(&mut self.overlay_windows);
         overlay::window::destroy_overlay_windows(&windows);
+    }
+
+    /// Monitor layout changed: rebuild the visible overlay on the new monitors
+    /// while keeping the remaining display time.
+    fn on_display_change(&mut self) {
+        if !self.core.is_overlay_active() {
+            return;
+        }
+        let Some(plan) = self.active_overlay_plan.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        let Some(remaining) = self.core.overlay_remaining(now) else {
+            return;
+        };
+        if remaining.is_zero() {
+            if self.core.dismiss_overlay(now).is_some() {
+                self.close_overlay_windows();
+                self.sync_schedule();
+            }
+            return;
+        }
+        let remaining_secs = countdown_seconds(remaining);
+        self.close_overlay_windows();
+        if !self.create_overlay_windows_for(&plan, now, remaining_secs) {
+            self.sync_schedule();
+        }
     }
 
     /// The user held the space bar for 10 seconds.
