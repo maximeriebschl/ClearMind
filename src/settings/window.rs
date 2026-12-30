@@ -19,18 +19,20 @@ use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ODT_BUTTON,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_RETURN};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, MoveWindow,
-    PostMessageW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CREATESTRUCTW,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NUMBER, ES_WANTRETURN, IDCANCEL, IDOK,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DPICHANGED,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgCtrlID, GetDlgItem,
+    GetParent, MoveWindow, PostMessageW, SendMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
+    BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+    CREATESTRUCTW, DLGC_WANTALLKEYS, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_NUMBER, ES_WANTRETURN, IDCANCEL, IDOK, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_SHOWNORMAL, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
+    WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 /// `SS_RIGHT` from `Win32::System::SystemServices` (static text, right-aligned).
@@ -48,16 +50,21 @@ use crate::platform::win32::{
 };
 use crate::settings::controls::{
     self, ID_AUTOSTART_CHECK, ID_DURATION_EDIT, ID_ERROR_LABEL, ID_INTERVAL_COMBO,
-    ID_INTERVAL_EDIT, ID_NEXT_LABEL, ID_PAUSE_BUTTON, ID_SAVE_BUTTON, ID_TEST_BUTTON, ID_TEXT_EDIT,
+    ID_INTERVAL_EDIT, ID_MESSAGE_LABEL, ID_NEXT_LABEL, ID_PAUSE_BUTTON, ID_SAVE_BUTTON,
+    ID_TEST_BUTTON, ID_TEXT_EDIT,
 };
 use crate::state::{format_countdown, StatusSnapshot};
-use crate::theme::{ACCENT, BG, TEXT, WHITE};
+use crate::theme::{self, ACCENT, BG, TEXT, WHITE};
 
 /// Window class name of the settings window.
 pub const SETTINGS_CLASS: &str = "ClearMindSettings";
 /// Refresh timer (only active while the window exists).
 pub const TIMER_REFRESH: usize = 4;
+/// One-shot timer that clears the success message.
+const TIMER_MESSAGE: usize = 5;
 const REFRESH_INTERVAL_MS: u32 = 1000;
+const MESSAGE_DURATION_MS: u32 = 3000;
+const SUBCLASS_ID: usize = 1;
 
 // Logical client size at 96 DPI; scaled by the effective DPI, clamped to the
 // monitor work area.
@@ -142,6 +149,7 @@ struct Controls {
     text_edit: HWND,
     autostart_check: HWND,
     error_label: HWND,
+    message_label: HWND,
     next_label: HWND,
     save_btn: HWND,
     test_btn: HWND,
@@ -165,6 +173,7 @@ impl Controls {
             text_edit: ptr::null_mut(),
             autostart_check: ptr::null_mut(),
             error_label: ptr::null_mut(),
+            message_label: ptr::null_mut(),
             next_label: ptr::null_mut(),
             save_btn: ptr::null_mut(),
             test_btn: ptr::null_mut(),
@@ -188,6 +197,7 @@ impl Controls {
             self.text_edit,
             self.autostart_check,
             self.error_label,
+            self.message_label,
             self.next_label,
             self.save_btn,
             self.test_btn,
@@ -201,6 +211,7 @@ impl Controls {
 /// State attached to the settings window (`GWLP_USERDATA`).
 struct SettingsCtx {
     controller: HWND,
+    hwnd: HWND,
     /// Effective UI scale (DPI scale clamped to the work area).
     scale: f32,
     controls: Controls,
@@ -429,7 +440,10 @@ pub unsafe extern "system" fn settings_proc(
             // SAFETY: `hdc` is the device context of a child control of this
             // window; colours and the returned brush are valid during the draw.
             unsafe {
-                SetTextColor(hdc, TEXT);
+                let is_error = msg == WM_CTLCOLORSTATIC
+                    && lparam != 0
+                    && GetDlgCtrlID(lparam as HWND) == ID_ERROR_LABEL;
+                SetTextColor(hdc, if is_error { theme::ERROR } else { TEXT });
                 SetBkColor(hdc, BG);
             }
             ctx.bg_brush as LRESULT
@@ -473,6 +487,8 @@ pub unsafe extern "system" fn settings_proc(
         WM_TIMER => {
             if wparam == TIMER_REFRESH {
                 refresh_status(ctx);
+            } else if wparam == TIMER_MESSAGE {
+                show_message(ctx, "");
             }
             0
         }
@@ -502,6 +518,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     // by the context and deleted in its Drop implementation.
     let ctx = Box::new(SettingsCtx {
         controller,
+        hwnd,
         scale,
         controls: Controls::empty(),
         fonts: Fonts::create(scale),
@@ -662,6 +679,16 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         ID_ERROR_LABEL,
         (0, 0, 0, 0),
     );
+    let message_label = create_child(
+        hinstance,
+        0,
+        "STATIC",
+        "",
+        0,
+        hwnd,
+        ID_MESSAGE_LABEL,
+        (0, 0, 0, 0),
+    );
     let next_label = create_child(
         hinstance,
         0,
@@ -718,6 +745,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         text_edit,
         autostart_check,
         error_label,
+        message_label,
         next_label,
         save_btn,
         test_btn,
@@ -725,6 +753,14 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     };
     if !ctx.controls.all_valid() {
         return -1;
+    }
+    // Enter on "Test-Overlay" or "Pausieren" saves instead of activating the
+    // focused button.
+    // SAFETY: both are child buttons of this window and stay alive until the
+    // subclass is removed in WM_NCDESTROY.
+    unsafe {
+        SetWindowSubclass(test_btn, Some(enter_to_save_subclass), SUBCLASS_ID, 0);
+        SetWindowSubclass(pause_btn, Some(enter_to_save_subclass), SUBCLASS_ID, 0);
     }
     apply_fonts(ctx);
     layout_controls(ctx);
@@ -768,7 +804,7 @@ fn on_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
 
 fn apply_fonts(ctx: &SettingsCtx) {
     let c = &ctx.controls;
-    let styled: [(HWND, HFONT); 18] = [
+    let styled: [(HWND, HFONT); 19] = [
         (c.title, ctx.fonts.title),
         (c.subtitle, ctx.fonts.subtitle),
         (c.interval_label, ctx.fonts.section),
@@ -778,6 +814,7 @@ fn apply_fonts(ctx: &SettingsCtx) {
         (c.text_label, ctx.fonts.section),
         (c.text_hint, ctx.fonts.small),
         (c.error_label, ctx.fonts.emphasis),
+        (c.message_label, ctx.fonts.body),
         (c.next_label, ctx.fonts.body),
         (c.interval_combo, ctx.fonts.body),
         (c.interval_edit, ctx.fonts.body),
@@ -802,7 +839,7 @@ fn apply_fonts(ctx: &SettingsCtx) {
 fn layout_controls(ctx: &SettingsCtx) {
     let s = |value: i32| -> i32 { (value as f32 * ctx.scale).round() as i32 };
     let c = &ctx.controls;
-    let layout: [(HWND, i32, i32, i32, i32); 18] = [
+    let layout: [(HWND, i32, i32, i32, i32); 19] = [
         (c.title, 36, 34, 320, 42),
         (c.subtitle, 36, 78, 320, 20),
         (c.interval_label, 36, 122, 320, 20),
@@ -816,11 +853,12 @@ fn layout_controls(ctx: &SettingsCtx) {
         (c.text_hint, 384, 304, 200, 18),
         (c.text_edit, 36, 328, 548, 130),
         (c.autostart_check, 36, 478, 400, 24),
-        (c.error_label, 36, 512, 548, 22),
-        (c.next_label, 36, 538, 548, 22),
-        (c.save_btn, 36, 576, 170, 42),
-        (c.test_btn, 216, 576, 170, 42),
-        (c.pause_btn, 396, 576, 188, 42),
+        (c.error_label, 36, 504, 548, 20),
+        (c.message_label, 36, 526, 548, 20),
+        (c.next_label, 36, 548, 548, 20),
+        (c.save_btn, 36, 580, 170, 42),
+        (c.test_btn, 216, 580, 170, 42),
+        (c.pause_btn, 396, 580, 188, 42),
     ];
     for (control, x, y, width, height) in layout {
         if !control.is_null() {
@@ -937,7 +975,16 @@ fn paint_accent_bar(hwnd: HWND, ctx: &SettingsCtx) {
 
 fn on_command(hwnd: HWND, ctx: &SettingsCtx, id: i32, code: u32) {
     match id {
-        ID_INTERVAL_COMBO if code == CBN_SELCHANGE => on_preset_changed(ctx),
+        ID_INTERVAL_COMBO => {
+            show_error(ctx, "");
+            if code == CBN_SELCHANGE {
+                on_preset_changed(ctx);
+            }
+        }
+        ID_INTERVAL_EDIT | ID_DURATION_EDIT | ID_TEXT_EDIT if code == EN_CHANGE => {
+            show_error(ctx, "");
+        }
+        ID_AUTOSTART_CHECK if code == BN_CLICKED => show_error(ctx, ""),
         ID_SAVE_BUTTON if code == BN_CLICKED => save(ctx),
         ID_TEST_BUTTON if code == BN_CLICKED => test_overlay(ctx),
         ID_PAUSE_BUTTON if code == BN_CLICKED => toggle_pause(ctx),
@@ -951,6 +998,58 @@ fn on_command(hwnd: HWND, ctx: &SettingsCtx, id: i32, code: u32) {
             }
         }
         _ => {}
+    }
+}
+
+/// Lets Enter on secondary buttons fall through to the normal message loop,
+/// where it is turned into a save instead of activating the focused button.
+unsafe extern "system" fn enter_to_save_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    _refdata: usize,
+) -> LRESULT {
+    match msg {
+        WM_GETDLGCODE => {
+            let is_enter = lparam != 0
+                && unsafe {
+                    let message = &*(lparam as *const MSG);
+                    message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
+                };
+            if is_enter {
+                // SAFETY: forwards the message to the original button procedure.
+                return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+                    | DLGC_WANTALLKEYS as LRESULT;
+            }
+            // SAFETY: forwards the message to the original button procedure.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        WM_KEYDOWN if wparam == VK_RETURN as usize => {
+            // SAFETY: `hwnd` is a button whose parent is the settings window;
+            // the parent handles WM_COMMAND synchronously.
+            let parent = unsafe { GetParent(hwnd) };
+            if !parent.is_null() {
+                // SAFETY: the parent handles WM_COMMAND synchronously and does
+                // not touch the button's keyboard state.
+                unsafe {
+                    SendMessageW(parent, WM_COMMAND, ID_SAVE_BUTTON as usize, 0);
+                }
+            }
+            0
+        }
+        WM_NCDESTROY => {
+            // SAFETY: removes the subclass installed in `on_create`.
+            unsafe {
+                RemoveWindowSubclass(hwnd, Some(enter_to_save_subclass), uid);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+        }
+        _ => {
+            // SAFETY: forwards all other messages to the original button.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
     }
 }
 
@@ -1105,7 +1204,28 @@ fn refresh_status(ctx: &SettingsCtx) {
 }
 
 fn show_error(ctx: &SettingsCtx, message: &str) {
-    win32::set_window_text(ctx.controls.error_label, message);
+    if !message.is_empty() {
+        show_message(ctx, "");
+    }
+    if win32::window_text(ctx.controls.error_label) != message {
+        win32::set_window_text(ctx.controls.error_label, message);
+    }
+    // SAFETY: repaint the static so the error colour from WM_CTLCOLORSTATIC is
+    // applied or removed immediately.
+    unsafe {
+        InvalidateRect(ctx.controls.error_label, ptr::null(), 1);
+    }
+}
+
+fn show_message(ctx: &SettingsCtx, message: &str) {
+    if win32::window_text(ctx.controls.message_label) != message {
+        win32::set_window_text(ctx.controls.message_label, message);
+    }
+    if message.is_empty() {
+        win32::kill_timer(ctx.hwnd, TIMER_MESSAGE);
+    } else {
+        win32::set_timer(ctx.hwnd, TIMER_MESSAGE, MESSAGE_DURATION_MS);
+    }
 }
 
 fn save(ctx: &SettingsCtx) {
@@ -1129,7 +1249,7 @@ fn save(ctx: &SettingsCtx) {
     match result {
         0 => {
             show_error(ctx, "");
-            win32::set_window_text(ctx.controls.next_label, "Einstellungen gespeichert.");
+            show_message(ctx, "Einstellungen gespeichert.");
         }
         1 => show_error(
             ctx,

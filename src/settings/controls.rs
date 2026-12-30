@@ -21,6 +21,7 @@ pub const ID_TEST_BUTTON: i32 = 107;
 pub const ID_PAUSE_BUTTON: i32 = 108;
 pub const ID_ERROR_LABEL: i32 = 109;
 pub const ID_NEXT_LABEL: i32 = 110;
+pub const ID_MESSAGE_LABEL: i32 = 111;
 
 /// Paints an owner-draw push button in the ClearMind palette.
 ///

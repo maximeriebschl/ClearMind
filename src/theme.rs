@@ -10,6 +10,8 @@ pub const ACCENT: COLORREF = rgb(0x65, 0xB7, 0xF0);
 pub const TEXT: COLORREF = rgb(0x17, 0x32, 0x4D);
 /// Neutral white for input fields.
 pub const WHITE: COLORREF = 0x00FF_FFFF;
+/// `#B42318` – validation and save errors.
+pub const ERROR: COLORREF = rgb(0xB4, 0x23, 0x18);
 /// Light accent tint used as the unfilled progress track (`#C5E4FB`).
 pub const TRACK: COLORREF = rgb(0xC5, 0xE4, 0xFB);
 
