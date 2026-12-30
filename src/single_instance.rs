@@ -1,7 +1,4 @@
-//! Single-instance protection using a named Windows mutex.
-//!
-//! The mutex lives in the `Local\` namespace, so it only spans the current
-//! logon session and never requires elevated rights.
+//! Single-instance protection using a per-session named mutex.
 
 use std::io;
 
@@ -28,17 +25,13 @@ impl SingleInstance {
     /// instance already holds it.
     pub fn acquire() -> io::Result<Option<Self>> {
         let name = to_wide(MUTEX_NAME);
-        // SAFETY: `name` is a NUL-terminated UTF-16 string alive for the call;
-        // a null security descriptor requests the default attributes and the
-        // mutex is created unowned (no wait on it).
+        // SAFETY: `name` is a NUL-terminated UTF-16 string alive for the call.
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `GetLastError` reads the calling thread's last error value
-        // which `CreateMutexW` has just set; a non-null handle means the call
-        // succeeded, so the error is either ERROR_SUCCESS or
-        // ERROR_ALREADY_EXISTS.
+        // SAFETY: `GetLastError` reads the calling thread's last error value which `CreateMutexW`
+        // has just set.
         let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         if already_running {
             // SAFETY: `handle` is a valid handle returned by CreateMutexW and
@@ -66,10 +59,8 @@ impl Drop for SingleInstance {
 /// class) to show its settings window. Best effort: failures are ignored.
 pub fn notify_existing_instance(controller_class: &str, message: u32) {
     let class = to_wide(controller_class);
-    // SAFETY: `class` is a NUL-terminated UTF-16 string alive during the call;
-    // `FindWindowW` only looks up a window of the current desktop and returns
-    // a borrowed handle. Posting a message to a foreign window of the same
-    // user is allowed and does not block.
+    // SAFETY: `class` is a NUL-terminated UTF-16 string alive during the call; `FindWindowW` only
+    // looks up a window of the current desktop and returns a borrowed handle.
     unsafe {
         let hwnd: HWND = FindWindowW(class.as_ptr(), std::ptr::null());
         if !hwnd.is_null() {

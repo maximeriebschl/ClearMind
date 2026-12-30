@@ -15,7 +15,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, SendMessageW, SetTimer,
-    SetWindowLongPtrW, SetWindowTextW, GWLP_USERDATA, WM_SETTEXT,
+    SetWindowLongPtrW, GWLP_USERDATA, WM_SETTEXT,
 };
 
 /// Font face used everywhere in the application.
@@ -37,11 +37,8 @@ pub fn module_handle() -> windows_sys::Win32::Foundation::HINSTANCE {
 
 /// Stores a pointer-sized value in the window's `GWLP_USERDATA` slot.
 pub fn set_user_data(hwnd: HWND, ptr: *mut c_void) {
-    // SAFETY: `hwnd` must be a valid window created by this process (the
-    // callers only pass their own windows). `GWLP_USERDATA` is unused by
-    // Windows for our window classes, so storing an owned pointer is sound as
-    // long as it is cleared before the pointee is dropped (done in
-    // `WM_NCDESTROY`).
+    // SAFETY: `hwnd` must be a valid window created by this process (the callers only pass their
+    // own windows).
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
     }
@@ -104,22 +101,12 @@ pub fn set_window_text(hwnd: HWND, text: &str) {
     }
 }
 
-/// Convenience wrapper with the `SetWindowTextW` signature.
-pub fn set_window_text_direct(hwnd: HWND, text: &str) {
-    let wide = to_wide(text);
-    // SAFETY: as above.
-    unsafe {
-        SetWindowTextW(hwnd, wide.as_ptr());
-    }
-}
-
 /// Creates a ClearType `Segoe UI` font. `height_px` is the character height in
 /// physical pixels (positive value; converted to the negative `lfHeight` form).
 pub fn create_font(height_px: i32, weight: i32) -> HFONT {
     let face = to_wide(FONT_FACE);
-    // SAFETY: `face` is a NUL-terminated UTF-16 string alive during the call;
-    // the returned HFONT is owned by the caller and must be deleted with
-    // `DeleteObject`.
+    // SAFETY: `face` is a NUL-terminated UTF-16 string alive during the call; the returned HFONT is
+    // owned by the caller and must be deleted with `DeleteObject`.
     unsafe {
         CreateFontW(
             -height_px.abs().max(1),

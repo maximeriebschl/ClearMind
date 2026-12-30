@@ -1,8 +1,4 @@
-//! Persistent application settings.
-//!
-//! Settings live in `%APPDATA%\ClearMind\settings.json`. The module is free of
-//! Win32 dependencies so that it can be exercised by integration tests on any
-//! Windows host.
+//! Persistent settings in `%APPDATA%\ClearMind\settings.json`; no Win32 dependencies.
 
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -261,7 +257,8 @@ pub fn load_from(path: &Path) -> (Settings, LoadStatus) {
         Err(_) => return (Settings::default(), LoadStatus::Unreadable),
     };
 
-    match serde_json::from_slice::<Settings>(&bytes) {
+    let json = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    match serde_json::from_slice::<Settings>(json) {
         Ok(settings) => (settings.normalized(), LoadStatus::Loaded),
         Err(_) => {
             // Keep the broken content for diagnosis, then replace it with defaults.

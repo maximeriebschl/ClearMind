@@ -1,10 +1,4 @@
-//! Native fullscreen overlay windows – one borderless topmost window per
-//! monitor.
-//!
-//! The primary overlay receives keyboard focus and handles the space bar hold
-//! directly in its window procedure. Secondary overlays are created with
-//! `WS_EX_NOACTIVATE` so they never steal focus. Everything runs on the single
-//! UI thread and the single message loop.
+//! Borderless topmost overlay windows, one per monitor.
 
 // `HINSTANCE` is an opaque handle passed back to Win32, never dereferenced by
 // Rust.
@@ -12,17 +6,20 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EndPaint, InvalidateRect, SelectObject, PAINTSTRUCT, SRCCOPY,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, PostMessageW,
     SetForegroundWindow, SetWindowPos, CREATESTRUCTW, HWND_TOPMOST, MA_ACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_MOUSEACTIVATE,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SYSCHAR, WM_TIMER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SYSCHAR, WM_TIMER, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -31,7 +28,7 @@ use crate::monitors::MonitorInfo;
 use crate::overlay::keyboard::{HoldTracker, KeyDownOutcome, KeyUpOutcome};
 use crate::overlay::render::{self, OverlayLayout, OverlayView};
 use crate::platform::win32::{self, to_wide};
-use crate::state::OverlayPlan;
+use crate::state::{format_countdown, OverlayPlan};
 
 /// Window class name of the overlay windows.
 pub const OVERLAY_CLASS: &str = "ClearMindOverlay";
@@ -43,7 +40,7 @@ const HOLD_PROGRESS_INTERVAL_MS: u32 = 50;
 struct OverlayCtx {
     controller: HWND,
     dpi: u32,
-    is_primary: bool,
+    overlay_has_focus: bool,
     remaining_secs: u64,
     text: String,
     hold: HoldTracker,
@@ -61,6 +58,7 @@ pub fn create_overlay_windows(
     hinstance: HINSTANCE,
     monitors: &[MonitorInfo],
     plan: &OverlayPlan,
+    remaining_secs: u64,
 ) -> Vec<HWND> {
     if monitors.is_empty() {
         return Vec::new();
@@ -76,15 +74,12 @@ pub fn create_overlay_windows(
 
     for (index, monitor) in monitors.iter().enumerate() {
         let is_primary = index == primary_index;
-        let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        if !is_primary {
-            ex_style |= WS_EX_NOACTIVATE;
-        }
+        let ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let ctx = Box::new(OverlayCtx {
             controller,
             dpi: monitor.dpi,
-            is_primary,
-            remaining_secs: plan.duration.as_secs(),
+            overlay_has_focus: false,
+            remaining_secs,
             text: plan.text.clone(),
             hold: HoldTracker::new(),
             hold_timer_active: false,
@@ -103,11 +98,7 @@ pub fn create_overlay_windows(
             has_layout: false,
         });
         let ctx_ptr = Box::into_raw(ctx);
-        // SAFETY: the class name and title are NUL-terminated UTF-16 buffers
-        // alive during the call; `ctx_ptr` is a valid heap pointer passed as
-        // lpCreateParams and stored in GWLP_USERDATA during WM_NCCREATE. The
-        // new window is owned by this thread, so all messages go through
-        // `overlay_proc` on this thread.
+        // SAFETY: the class name and title are NUL-terminated UTF-16 buffers alive during the call.
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
@@ -160,9 +151,7 @@ pub fn create_overlay_windows(
         if !is_primary {
             continue;
         }
-        // SAFETY: valid window handle; SWP_SHOWWINDOW shows it topmost. The
-        // window was not created with WS_VISIBLE, so Windows does not try to
-        // activate it before SetForegroundWindow is called.
+        // SAFETY: valid window handle; SWP_SHOWWINDOW shows it topmost.
         unsafe {
             SetWindowPos(
                 hwnd,
@@ -186,9 +175,8 @@ pub fn create_overlay_windows(
 /// Destroys all overlay windows created for one reminder.
 pub fn destroy_overlay_windows(windows: &[HWND]) {
     for &hwnd in windows {
-        // SAFETY: `hwnd` is an overlay window owned by this thread; destroying
-        // it triggers WM_NCDESTROY which frees its `OverlayCtx` box and kills
-        // the progress timer.
+        // SAFETY: `hwnd` is an overlay window owned by this thread; destroying it triggers
+        // WM_NCDESTROY which frees its `OverlayCtx` box and kills the progress timer.
         unsafe {
             DestroyWindow(hwnd);
         }
@@ -209,9 +197,8 @@ pub unsafe extern "system" fn overlay_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        // SAFETY: during WM_NCCREATE `lParam` is a valid pointer to the
-        // CREATESTRUCTW of this CreateWindowExW call; `lpCreateParams` is the
-        // `Box<OverlayCtx>` pointer we passed in.
+        // SAFETY: during WM_NCCREATE `lParam` is a valid pointer to the CREATESTRUCTW of this
+        // CreateWindowExW call; `lpCreateParams` is the `Box<OverlayCtx>` pointer we passed in.
         let create = lparam as *const CREATESTRUCTW;
         let ctx = unsafe { (*create).lpCreateParams };
         win32::set_user_data(hwnd, ctx);
@@ -236,10 +223,7 @@ pub unsafe extern "system" fn overlay_proc(
         // SAFETY: no context yet (messages sent before WM_NCCREATE).
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    // SAFETY: `ctx_ptr` is the live box stored at WM_NCCREATE. Only this
-    // window's procedure on the UI thread accesses it, and no call inside the
-    // match re-enters the overlay procedure (messages to the controller use
-    // PostMessageW or are sent to a different window).
+    // SAFETY: `ctx_ptr` is the live box stored at WM_NCCREATE.
     let ctx = unsafe { &mut *ctx_ptr };
 
     match msg {
@@ -257,9 +241,22 @@ pub unsafe extern "system" fn overlay_proc(
             0
         }
         WM_CHAR | WM_SYSCHAR => 0,
+        WM_SETFOCUS => {
+            notify_focus_changed(ctx);
+            0
+        }
         WM_KILLFOCUS => {
             // Losing focus always resets a running hold.
             reset_hold(hwnd, ctx);
+            notify_focus_changed(ctx);
+            0
+        }
+        messages::OVERLAY_FOCUS_STATE => {
+            let has_focus = wparam != 0;
+            if ctx.overlay_has_focus != has_focus {
+                ctx.overlay_has_focus = has_focus;
+                invalidate_all(hwnd);
+            }
             0
         }
         WM_TIMER => {
@@ -341,24 +338,55 @@ fn paint(hwnd: HWND, ctx: &mut OverlayCtx) {
         }
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
-        let countdown = format!("Noch {} s", ctx.remaining_secs);
-        let hold_fraction = if ctx.is_primary {
-            ctx.hold.progress_fraction(Instant::now())
+        let width = rc.right - rc.left;
+        let height = rc.bottom - rc.top;
+        if width <= 0 || height <= 0 {
+            EndPaint(hwnd, &ps);
+            return;
+        }
+        let countdown = format_countdown(Duration::from_secs(ctx.remaining_secs));
+        let hold_fraction = ctx.hold.progress_fraction(Instant::now());
+        let hint = if ctx.overlay_has_focus {
+            render::HOLD_HINT
         } else {
-            None
+            render::NO_FOCUS_HINT
         };
         let view = OverlayView {
-            width: rc.right - rc.left,
-            height: rc.bottom - rc.top,
+            width,
+            height,
             dpi: ctx.dpi,
             text: &ctx.text,
-            hint: render::HOLD_HINT,
-            auto_close: render::AUTO_CLOSE_HINT,
+            hint,
             countdown: &countdown,
             hold_fraction,
         };
-        if let Some(layout) = render::paint_overlay(hdc, &view) {
-            apply_layout(ctx, &layout);
+        // Draw the whole frame into an off-screen bitmap and copy it in one
+        // BitBlt, so partial repaints never show a half-finished frame.
+        let memory_dc = CreateCompatibleDC(hdc);
+        let bitmap = if memory_dc.is_null() {
+            std::ptr::null_mut()
+        } else {
+            CreateCompatibleBitmap(hdc, width, height)
+        };
+        if !memory_dc.is_null() && !bitmap.is_null() {
+            let previous = SelectObject(memory_dc, bitmap);
+            if let Some(layout) = render::paint_overlay(memory_dc, &view) {
+                apply_layout(ctx, &layout);
+            }
+            BitBlt(hdc, 0, 0, width, height, memory_dc, 0, 0, SRCCOPY);
+            SelectObject(memory_dc, previous);
+            DeleteObject(bitmap);
+            DeleteDC(memory_dc);
+        } else {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            if !memory_dc.is_null() {
+                DeleteDC(memory_dc);
+            }
+            if let Some(layout) = render::paint_overlay(hdc, &view) {
+                apply_layout(ctx, &layout);
+            }
         }
         EndPaint(hwnd, &ps);
     }
@@ -395,7 +423,7 @@ fn invalidate_progress(hwnd: HWND, ctx: &OverlayCtx) {
 }
 
 fn handle_key_down(hwnd: HWND, ctx: &mut OverlayCtx, wparam: WPARAM, lparam: LPARAM) {
-    if !ctx.is_primary || wparam as u16 != VK_SPACE {
+    if wparam as u16 != VK_SPACE {
         return;
     }
     // Bit 30 of lParam is set for auto-repeat key-down messages.
@@ -410,7 +438,7 @@ fn handle_key_down(hwnd: HWND, ctx: &mut OverlayCtx, wparam: WPARAM, lparam: LPA
 }
 
 fn handle_key_up(hwnd: HWND, ctx: &mut OverlayCtx, wparam: WPARAM) {
-    if !ctx.is_primary || wparam as u16 != VK_SPACE {
+    if wparam as u16 != VK_SPACE {
         return;
     }
     match ctx.hold.key_up(Instant::now()) {
@@ -456,5 +484,13 @@ fn notify_hold_complete(ctx: &OverlayCtx) {
     // PostMessageW only queues the notification and never blocks.
     unsafe {
         PostMessageW(ctx.controller, messages::OVERLAY_HOLD_COMPLETE, 0, 0);
+    }
+}
+
+fn notify_focus_changed(ctx: &OverlayCtx) {
+    // SAFETY: as in `notify_hold_complete`; the controller recomputes the
+    // shared focus state once the new focus is settled.
+    unsafe {
+        PostMessageW(ctx.controller, messages::OVERLAY_FOCUS_CHANGED, 0, 0);
     }
 }

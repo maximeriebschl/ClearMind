@@ -1,9 +1,4 @@
-//! Monitor enumeration via `EnumDisplayMonitors` / `GetMonitorInfoW`.
-//!
-//! Each physical monitor is reported with its full bounds (including the
-//! taskbar area), its work area, whether it is the primary monitor and its
-//! effective DPI (via `GetDpiForMonitor`, the process is Per-Monitor-V2 DPI
-//! aware through the embedded manifest).
+//! Monitor enumeration (`EnumDisplayMonitors`), bounds, primary flag and DPI.
 
 use std::ffi::c_void;
 
@@ -48,11 +43,8 @@ impl From<RECT> for Rect {
 /// Geometry and DPI information of one connected monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorInfo {
-    /// Full monitor bounds; the overlay covers exactly this rectangle,
-    /// including any taskbar area.
+    /// Full monitor bounds, including any taskbar area.
     pub rect: Rect,
-    /// Work area (excluding the taskbar).
-    pub work_rect: Rect,
     pub is_primary: bool,
     /// Effective horizontal DPI (96 = 100 %, 144 = 150 %, ...).
     pub dpi: u32,
@@ -64,10 +56,8 @@ pub struct MonitorInfo {
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     let mut monitors: Vec<MonitorInfo> = Vec::new();
     let context = &mut monitors as *mut Vec<MonitorInfo> as *mut c_void;
-    // SAFETY: `EnumDisplayMonitors` invokes `monitor_callback` synchronously on
-    // this thread with `context` as `lParam`. `monitors` lives on this stack
-    // frame for the entire call, the callback only pushes into it and never
-    // unwinds (the callback body performs no panicking operations).
+    // SAFETY: `EnumDisplayMonitors` invokes `monitor_callback` synchronously on this thread with
+    // `context` as `lParam`.
     unsafe {
         EnumDisplayMonitors(
             std::ptr::null_mut(),
@@ -100,9 +90,8 @@ unsafe extern "system" fn monitor_callback(
     let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
 
-    // SAFETY: `hmonitor` is supplied by EnumDisplayMonitors and `info` is a
-    // correctly sized MONITORINFOEXW (a superset of MONITORINFO) whose
-    // `cbSize` is set as required by GetMonitorInfoW.
+    // SAFETY: `hmonitor` is supplied by EnumDisplayMonitors and `info` is a correctly sized
+    // MONITORINFOEXW (a superset of MONITORINFO) whose `cbSize` is set as required by
     let ok = unsafe { GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut MONITORINFO) };
     if ok == 0 {
         return 1;
@@ -117,7 +106,6 @@ unsafe extern "system" fn monitor_callback(
 
     monitors.push(MonitorInfo {
         rect: Rect::from(info.monitorInfo.rcMonitor),
-        work_rect: Rect::from(info.monitorInfo.rcWork),
         is_primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         dpi,
     });

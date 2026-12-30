@@ -1,8 +1,4 @@
-//! ClearMind – minimalistischer Windows-Erinnerungsassistent.
-//!
-//! The crate is split into platform-independent logic ([`config`],
-//! [`scheduler`], [`state`], [`overlay::keyboard`]) and the thin Win32 layer
-//! ([`app`], [`platform`], [`monitors`], [`tray`], [`settings`], [`overlay`]).
+//! ClearMind – Windows reminder app with fullscreen break overlay.
 
 pub mod app;
 pub mod config;

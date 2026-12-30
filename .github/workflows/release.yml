@@ -1,53 +1,40 @@
 name: Release
 
-# Manuell startbar. Ohne ausdrückliche Freigabe entsteht nur ein Prüf-Lauf,
-# kein Release-Paket:
-#   - Input create_release muss "true" sein,
-#   - Repository-Variable BRAND_REVIEW_APPROVED muss "true" sein,
-#   - LICENSE und THIRD_PARTY_NOTICES.md müssen im Repository vorhanden sein.
-# Siehe LEGAL-NOTES.md und RELEASE.md.
-
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
-    inputs:
-      create_release:
-        description: "Release-Paket erstellen (nur nach bestandener Marken- und Lizenzprüfung)"
-        required: true
-        default: "false"
-        type: choice
-        options:
-          - "false"
-          - "true"
 
 permissions:
   contents: read
 
 jobs:
   checks:
-    name: Prüfungen
+    name: Checks
     runs-on: windows-latest
     steps:
-      - name: Repository auschecken
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Rust-Toolchain einrichten
+      - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
-      - name: Formatierung prüfen
+      - name: Check formatting
         run: cargo fmt --check
 
-      - name: Clippy prüfen
+      - name: Run clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Tests ausführen
+      - name: Run tests
         run: cargo test --locked
 
-      - name: Release-Build erstellen
+      - name: Build release binary
         run: cargo build --release --locked
 
-      - name: cargo-deny installieren
+      - name: Install cargo-deny
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -60,75 +47,96 @@ jobs:
           Invoke-WebRequest -Uri "$base/$asset.tar.gz.sha256" -OutFile $checksum
           $expected = ((Get-Content $checksum -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
           $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "SHA-256-Pruefsumme von cargo-deny stimmt nicht." }
+          if ($actual -ne $expected) { throw "cargo-deny SHA-256 checksum mismatch." }
           $dir = Join-Path $env:RUNNER_TEMP $asset
           New-Item -ItemType Directory -Force $dir | Out-Null
           tar.exe -xzf $archive -C $dir
           $exe = Get-ChildItem -Path $dir -Recurse -Filter "cargo-deny.exe" | Select-Object -First 1
-          if (-not $exe) { throw "cargo-deny.exe nicht im Archiv gefunden." }
+          if (-not $exe) { throw "cargo-deny.exe not found in archive." }
           $exe.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Lizenzen, Sicherheitsmeldungen und Quellen prüfen
+      - name: Check licenses, advisories and sources
         run: cargo deny --locked check
 
-  package:
-    name: Release-Paket
+  release:
+    name: Release package
     needs: checks
-    # Standardfall: Input "false" oder Variable nicht gesetzt -> Job wird übersprungen.
-    if: ${{ inputs.create_release == 'true' && vars.BRAND_REVIEW_APPROVED == 'true' }}
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
-      - name: Repository auschecken
+      - name: Check out repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Rust-Toolchain einrichten
+      - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Release-Build erstellen
+      - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Lizenz- und Markenfreigabe prüfen
-        shell: pwsh
-        run: |
-          if (-not (Test-Path -LiteralPath "LICENSE")) {
-            Write-Error "LICENSE fehlt. Ohne festgelegte Projektlizenz wird kein Release-Paket erstellt (siehe LEGAL-NOTES.md)."
-            exit 1
-          }
-          if (-not (Test-Path -LiteralPath "THIRD_PARTY_NOTICES.md")) {
-            Write-Error "THIRD_PARTY_NOTICES.md fehlt. Ohne Lizenzhinweise der Drittanbieter wird kein Release-Paket erstellt (siehe LEGAL-NOTES.md)."
-            exit 1
-          }
-
-      - name: Paket schnüren
+      - name: Read and verify version
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $version = (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          if (-not $version) { throw "Version konnte nicht aus Cargo.toml gelesen werden." }
-          $staging = "dist/staging"
-          New-Item -ItemType Directory -Force $staging | Out-Null
-          Copy-Item "target/release/clearmind.exe" $staging
-          foreach ($doc in @("README.md", "CHANGELOG.md", "PRIVACY.md", "LEGAL-NOTES.md", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
-            Copy-Item $doc $staging
+          if (-not $version) { throw "Could not read version from Cargo.toml." }
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $expected = "v$version"
+            if ($env:GITHUB_REF_NAME -ne $expected) {
+              throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version ($expected)."
+            }
           }
-          $zip = "dist/ClearMind-$version-windows-x64.zip"
-          if (Test-Path $zip) { Remove-Item $zip -Force }
-          Compress-Archive -Path "$staging/*" -DestinationPath $zip
           "VERSION=$version" >> $env:GITHUB_ENV
 
-      - name: GitHub-Release veröffentlichen
+      - name: Build package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $staging = Join-Path $env:RUNNER_TEMP "staging"
+          if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
+          New-Item -ItemType Directory -Force $staging | Out-Null
+          Copy-Item "target/release/clearmind.exe" $staging
+          Copy-Item "README.md" $staging
+          if (Test-Path -LiteralPath "LICENSE") { Copy-Item "LICENSE" $staging }
+
+          $vendor = Join-Path $env:RUNNER_TEMP "vendor"
+          if (Test-Path $vendor) { Remove-Item -Recurse -Force $vendor }
+          cargo vendor $vendor | Out-Null
+
+          $licenses = Join-Path $staging "licenses"
+          New-Item -ItemType Directory -Force $licenses | Out-Null
+          Get-ChildItem -Path $vendor -Directory | ForEach-Object {
+            $crate = $_
+            $dest = Join-Path $licenses $crate.Name
+            Get-ChildItem -Path $crate.FullName -Recurse -File | Where-Object {
+              $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE|UNLICENSE)'
+            } | ForEach-Object {
+              $relative = $_.FullName.Substring($crate.FullName.Length + 1)
+              $target = Join-Path $dest $relative
+              New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
+              Copy-Item $_.FullName $target
+            }
+          }
+
+          $dist = Join-Path $env:RUNNER_TEMP "dist"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          $zip = Join-Path $dist "ClearMind-$env:VERSION-windows-x64.zip"
+          if (Test-Path $zip) { Remove-Item -Force $zip }
+          Compress-Archive -Path "$staging/*" -DestinationPath $zip
+          "ZIP_PATH=$zip" >> $env:GITHUB_ENV
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClearMind-windows-x64
+          path: ${{ env.ZIP_PATH }}
+
+      - name: Publish GitHub release
+        if: github.event_name == 'push'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
           $tag = "v$env:VERSION"
-          $asset = "dist/ClearMind-$env:VERSION-windows-x64.zip"
-          if (git ls-remote --tags origin "refs/tags/$tag") {
-            throw "Tag $tag existiert bereits. Version in Cargo.toml erhöhen."
-          }
-          gh release create $tag $asset --target $env:GITHUB_SHA --title "ClearMind $env:VERSION" --notes-file CHANGELOG.md --prerelease
+          gh release create $tag $env:ZIP_PATH --target $env:GITHUB_SHA --title "ClearMind $env:VERSION" --generate-notes

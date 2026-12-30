@@ -1,10 +1,4 @@
-//! Platform-independent application state.
-//!
-//! [`AppCore`] combines the persisted [`Settings`] with the
-//! [`ReminderScheduler`] and models every event the Win32 layer can observe:
-//! timer fired, overlay tick, hold-to-dismiss, session lock/unlock, power
-//! resume and settings changes. Keeping this logic free of Win32 handles makes
-//! it fully testable.
+//! Platform-independent application state and overlay scheduling.
 
 use std::time::{Duration, Instant};
 
@@ -73,11 +67,17 @@ pub struct StatusSnapshot {
     pub next_reminder: Option<Duration>,
 }
 
+/// A lock or suspend break at least this long counts as a real break: the
+/// next reminder is a full interval after returning.
+const BREAK_RESET_THRESHOLD: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Debug)]
 pub struct AppCore {
     settings: Settings,
     scheduler: ReminderScheduler,
     locked: bool,
+    /// Earliest lock or suspend timestamp of the current break.
+    break_since: Option<Instant>,
     overlay: Option<ActiveOverlay>,
 }
 
@@ -95,6 +95,7 @@ impl AppCore {
             settings,
             scheduler,
             locked: false,
+            break_since: None,
             overlay: None,
         }
     }
@@ -247,6 +248,21 @@ impl AppCore {
         }
     }
 
+    fn record_break_start(&mut self, now: Instant) {
+        self.break_since = Some(self.break_since.map_or(now, |since| since.min(now)));
+    }
+
+    fn finish_break(&mut self, now: Instant) {
+        let Some(since) = self.break_since.take() else {
+            return;
+        };
+        if now.saturating_duration_since(since) >= BREAK_RESET_THRESHOLD {
+            // `start` ignores paused and active-overlay states, so pause stays
+            // pause and a visible overlay keeps its schedule.
+            self.scheduler.start(now);
+        }
+    }
+
     /// Session was locked: no reminder may be shown on the secure desktop. An
     /// overlay that is currently visible is cancelled. Returns the kind of the
     /// cancelled overlay so the Win32 layer can destroy its windows.
@@ -255,13 +271,31 @@ impl AppCore {
             return None;
         }
         self.locked = true;
+        self.record_break_start(now);
         self.dismiss_overlay(now)
     }
 
-    /// Session was unlocked. The caller must resynchronise the timer with
-    /// [`AppCore::timer_wait`]; an overdue deadline is shown once.
-    pub fn on_session_unlock(&mut self) {
+    /// Session was unlocked. A break of at least five minutes starts a full
+    /// new interval; shorter breaks keep the existing schedule. The caller
+    /// must resynchronise the timer with [`AppCore::timer_wait`].
+    pub fn on_session_unlock(&mut self, now: Instant) {
         self.locked = false;
+        self.finish_break(now);
+    }
+
+    /// The system is suspending. The timestamp is recorded so the resume can
+    /// tell a short sleep from a real break.
+    pub fn on_suspend(&mut self, now: Instant) {
+        self.record_break_start(now);
+    }
+
+    /// The system resumed. A break of at least five minutes starts a full new
+    /// interval; shorter breaks keep the existing schedule. While the session
+    /// is still locked the elapsed time is accounted for at unlock instead.
+    pub fn on_resume(&mut self, now: Instant) {
+        if !self.locked {
+            self.finish_break(now);
+        }
     }
 
     /// Applies validated settings from the settings window. The pause flag is
@@ -370,6 +404,19 @@ mod tests {
     }
 
     #[test]
+    fn failed_overlay_dismissal_schedules_a_fresh_interval() {
+        let t0 = Instant::now();
+        let mut core = AppCore::new(Settings::default(), t0);
+        let due = t0 + Duration::from_secs(30 * 60);
+        core.reminder_timer_fired(due).unwrap();
+        // Overlay creation failed right when the reminder became due.
+        assert_eq!(core.dismiss_overlay(due), Some(OverlayKind::Reminder));
+        // The timer must be re-armed for a full interval, never immediately due.
+        assert_eq!(core.timer_wait(due), Some(Duration::from_secs(30 * 60)));
+        assert!(core.reminder_timer_fired(due).is_none());
+    }
+
+    #[test]
     fn dismiss_by_hold_restarts_interval() {
         let t0 = Instant::now();
         let mut core = AppCore::new(Settings::default(), t0);
@@ -453,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn lock_cancels_overlay_and_unlock_shows_due_reminder_once() {
+    fn lock_cancels_overlay_and_long_unlock_starts_fresh_interval() {
         let t0 = Instant::now();
         let mut core = AppCore::new(Settings::default(), t0);
         let due = t0 + Duration::from_secs(30 * 60);
@@ -469,21 +516,19 @@ mod tests {
             .is_none());
 
         let unlock = lock_at + Duration::from_secs(3600);
-        core.on_session_unlock();
-        // The cancelled reminder already scheduled a new interval; after one
-        // hour it is overdue and shown exactly once.
-        assert_eq!(core.timer_wait(unlock), Some(Duration::ZERO));
-        assert!(core.reminder_timer_fired(unlock).is_some());
-        let closed = unlock + Duration::from_secs(60);
+        core.on_session_unlock(unlock);
+        // A lock of at least five minutes counts as a real break: the next
+        // reminder is a full interval after unlock, not an overdue reminder.
+        assert_eq!(core.timer_wait(unlock), Some(Duration::from_secs(30 * 60)));
+        assert!(core.reminder_timer_fired(unlock).is_none());
         assert_eq!(
-            core.overlay_tick(closed),
-            OverlayTick::Closed(OverlayKind::Reminder)
+            core.timer_wait(unlock + Duration::from_secs(29 * 60)),
+            Some(Duration::from_secs(60))
         );
-        assert_eq!(core.timer_wait(closed), Some(Duration::from_secs(30 * 60)));
     }
 
     #[test]
-    fn lock_before_deadline_keeps_deadline_and_unlock_shows_late_reminder() {
+    fn lock_before_deadline_short_lock_keeps_deadline_and_shows_late_reminder() {
         let t0 = Instant::now();
         let mut core = AppCore::new(Settings::default(), t0);
         let lock_at = t0 + Duration::from_secs(29 * 60);
@@ -495,7 +540,8 @@ mod tests {
             .reminder_timer_fired(lock_at + Duration::from_secs(60))
             .is_none());
         let unlock = lock_at + Duration::from_secs(120);
-        core.on_session_unlock();
+        core.on_session_unlock(unlock);
+        // The lock was shorter than five minutes: the overdue reminder follows.
         assert_eq!(core.timer_wait(unlock), Some(Duration::ZERO));
         assert!(core.reminder_timer_fired(unlock).is_some());
         // Only one reminder, no burst.
@@ -508,18 +554,80 @@ mod tests {
         let mut core = AppCore::new(Settings::default(), t0);
         let lock_at = t0 + Duration::from_secs(10 * 60);
         core.on_session_lock(lock_at);
-        let unlock = lock_at + Duration::from_secs(5 * 60);
-        core.on_session_unlock();
-        assert_eq!(core.timer_wait(unlock), Some(Duration::from_secs(15 * 60)));
+        let unlock = lock_at + Duration::from_secs(4 * 60);
+        core.on_session_unlock(unlock);
+        assert_eq!(core.timer_wait(unlock), Some(Duration::from_secs(16 * 60)));
         assert!(core.reminder_timer_fired(unlock).is_none());
     }
 
     #[test]
-    fn resume_from_sleep_reevaluates_overdue_reminder() {
+    fn exactly_five_minutes_away_resets_the_interval() {
         let t0 = Instant::now();
         let mut core = AppCore::new(Settings::default(), t0);
-        let wake = t0 + Duration::from_secs(5 * 3600);
-        // Timer message never arrived while the machine was asleep.
+        core.on_suspend(t0 + Duration::from_secs(10 * 60));
+        let resume = t0 + Duration::from_secs(15 * 60);
+        core.on_resume(resume);
+        assert_eq!(core.timer_wait(resume), Some(Duration::from_secs(30 * 60)));
+        assert!(core.reminder_timer_fired(resume).is_none());
+    }
+
+    #[test]
+    fn short_suspend_keeps_schedule_and_long_suspend_resets_interval() {
+        let t0 = Instant::now();
+        let mut core = AppCore::new(Settings::default(), t0);
+        core.on_suspend(t0 + Duration::from_secs(10 * 60));
+        let short_resume = t0 + Duration::from_secs(14 * 60);
+        core.on_resume(short_resume);
+        assert_eq!(
+            core.timer_wait(short_resume),
+            Some(Duration::from_secs(16 * 60))
+        );
+
+        core.on_suspend(t0 + Duration::from_secs(28 * 60));
+        let long_resume = t0 + Duration::from_secs(34 * 60);
+        core.on_resume(long_resume);
+        assert_eq!(
+            core.timer_wait(long_resume),
+            Some(Duration::from_secs(30 * 60))
+        );
+        assert!(core.reminder_timer_fired(long_resume).is_none());
+    }
+
+    #[test]
+    fn break_timestamp_keeps_the_earlier_lock_or_suspend() {
+        let t0 = Instant::now();
+        let mut core = AppCore::new(Settings::default(), t0);
+        core.on_session_lock(t0 + Duration::from_secs(10 * 60));
+        core.on_suspend(t0 + Duration::from_secs(12 * 60));
+        // Resume while still locked must not finish the break early.
+        core.on_resume(t0 + Duration::from_secs(14 * 60));
+        assert!(core.is_locked());
+        let unlock = t0 + Duration::from_secs(15 * 60);
+        core.on_session_unlock(unlock);
+        assert_eq!(core.timer_wait(unlock), Some(Duration::from_secs(30 * 60)));
+    }
+
+    #[test]
+    fn long_break_keeps_paused_state() {
+        let t0 = Instant::now();
+        let mut core = AppCore::new(Settings::default(), t0);
+        core.pause(t0);
+        core.on_session_lock(t0 + Duration::from_secs(60));
+        let unlock = t0 + Duration::from_secs(60 * 60);
+        core.on_session_unlock(unlock);
+        assert!(core.scheduler().is_paused());
+        assert_eq!(core.timer_wait(unlock), None);
+        assert!(core.reminder_timer_fired(unlock).is_none());
+    }
+
+    #[test]
+    fn resume_from_short_sleep_reevaluates_overdue_reminder() {
+        let t0 = Instant::now();
+        let mut core = AppCore::new(Settings::default(), t0);
+        core.on_suspend(t0 + Duration::from_secs(29 * 60));
+        let wake = t0 + Duration::from_secs(32 * 60);
+        core.on_resume(wake);
+        // Less than five minutes of sleep: current overdue behaviour applies.
         assert_eq!(core.timer_wait(wake), Some(Duration::ZERO));
         assert!(core.reminder_timer_fired(wake).is_some());
         assert!(core.reminder_timer_fired(wake).is_none());

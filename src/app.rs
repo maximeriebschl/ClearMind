@@ -1,10 +1,5 @@
 //! Application entry point and Win32 message plumbing.
-//!
-//! ClearMind runs on a single UI thread with a single message loop. A hidden
-//! top-level "controller" window owns the reminder timer, the overlay session,
-//! the tray icon and the session/power notifications. All domain decisions
-//! live in [`crate::state::AppCore`]; this module only translates between
-//! Win32 messages and core events.
+//! All domain decisions live in `state::AppCore`.
 
 use std::ffi::c_void;
 use std::io;
@@ -15,18 +10,20 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsChild,
-    IsDialogMessageW, IsIconic, IsWindow, LoadCursorW, LoadIconW, MessageBoxW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, ShowWindow,
-    TranslateMessage, CREATESTRUCTW, HICON, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK,
-    MB_SETFOREGROUND, MSG, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE,
-    WM_NCDESTROY, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, IsChild, IsDialogMessageW, IsIconic, IsWindow, LoadCursorW, LoadIconW,
+    MessageBoxW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
+    SetForegroundWindow, ShowWindow, TranslateMessage, CREATESTRUCTW, HICON, IDC_ARROW,
+    IDI_APPLICATION, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MSG, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION,
+    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::config::{self, LoadStatus, SaveError, Settings};
 use crate::monitors::{self, MonitorInfo, Rect};
 use crate::overlay;
 use crate::platform::{power, session, win32};
+use crate::scheduler::countdown_seconds;
 use crate::settings;
 use crate::single_instance::{self, SingleInstance};
 use crate::startup;
@@ -38,9 +35,9 @@ pub const CONTROLLER_CLASS: &str = "ClearMindController";
 
 /// Reminder interval timer on the controller window (one-shot).
 pub const TIMER_REMINDER: usize = 1;
-/// One-second countdown timer while an overlay is visible.
+/// Countdown timer while an overlay is visible.
 pub const TIMER_OVERLAY_COUNTDOWN: usize = 2;
-const OVERLAY_COUNTDOWN_INTERVAL_MS: u32 = 1000;
+const OVERLAY_COUNTDOWN_INTERVAL_MS: u32 = 200;
 
 /// Custom window messages (`WM_APP + n`).
 pub mod messages {
@@ -54,6 +51,8 @@ pub mod messages {
     pub const OVERLAY_REMAINING: u32 = WM_APP + 3;
     /// Overlay → controller: the space bar was held long enough.
     pub const OVERLAY_HOLD_COMPLETE: u32 = WM_APP + 4;
+    /// Overlay → controller: keyboard focus moved between overlay windows.
+    pub const OVERLAY_FOCUS_CHANGED: u32 = WM_APP + 5;
     /// Settings → controller: write a `StatusSnapshot` to lParam.
     pub const GET_STATUS: u32 = WM_APP + 6;
     /// Settings → controller: write a clone of `Settings` to lParam.
@@ -66,6 +65,8 @@ pub mod messages {
     pub const TEST_OVERLAY: u32 = WM_APP + 10;
     /// Settings window destroyed → controller clears its handle.
     pub const SETTINGS_CLOSED: u32 = WM_APP + 11;
+    /// Controller → overlay: whether any overlay has focus (wParam != 0).
+    pub const OVERLAY_FOCUS_STATE: u32 = WM_APP + 12;
 }
 
 /// Test overlay request passed by pointer within a synchronous `SendMessageW`.
@@ -84,6 +85,10 @@ struct App {
     /// Last settings that were written to (or read from) disk.
     saved: Settings,
     overlay_windows: Vec<HWND>,
+    /// Whole seconds last sent to the overlays, to skip unchanged updates.
+    last_overlay_seconds: Option<u64>,
+    /// Plan of the currently shown overlay, used to rebuild it on display changes.
+    active_overlay_plan: Option<OverlayPlan>,
     settings_hwnd: HWND,
     taskbar_created_msg: u32,
     shutting_down: bool,
@@ -98,10 +103,8 @@ struct App {
 /// The code below therefore performs every re-entrant call with the borrow
 /// released, using separate short borrows before and after.
 unsafe fn app_mut<'a>(hwnd: HWND) -> Option<&'a mut App> {
-    // SAFETY: `GWLP_USERDATA` of the controller window holds the pointer to
-    // the `Box<App>` created in `run`; it is valid from WM_NCCREATE until the
-    // window is destroyed (cleared in WM_NCDESTROY). ClearMind is
-    // single-threaded, so no concurrent access exists.
+    // SAFETY: `GWLP_USERDATA` of the controller window holds the pointer to the `Box<App>` created
+    // in `run`.
     unsafe { win32::user_data::<App>(hwnd).as_mut() }
 }
 
@@ -132,10 +135,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => config::load_from(path),
         None => (Settings::default(), LoadStatus::Unreadable),
     };
-    let _ = load_status;
     // Reconcile the Run key with the saved preference. `sync` writes only when
-    // the stored command differs from the current executable path.
-    let _ = startup::sync(settings.start_with_windows);
+    // the stored command differs from the current executable path. When the
+    // settings file could not be read, keep the existing autostart entry
+    // instead of treating the defaults as the user's choice.
+    if load_status != LoadStatus::Unreadable {
+        let _ = startup::sync(settings.start_with_windows);
+    }
 
     let taskbar_message_text = win32::to_wide("TaskbarCreated");
     // SAFETY: the string is NUL-terminated and alive for the call.
@@ -150,9 +156,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let class = win32::to_wide(CONTROLLER_CLASS);
     let title = win32::to_wide("ClearMind");
-    // SAFETY: class and title are NUL-terminated buffers alive during the
-    // call. `app_ptr` is passed as lpCreateParams; the window procedure stores
-    // it in GWLP_USERDATA during WM_NCCREATE. The Box keeps its address.
+    // SAFETY: class and title are NUL-terminated buffers alive during the call. `app_ptr` is passed
+    // as lpCreateParams; the window procedure stores it in GWLP_USERDATA during WM_NCCREATE.
     let controller = unsafe {
         CreateWindowExW(
             0,
@@ -200,9 +205,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: MSG is a plain C struct for which all-zero is a valid value.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
-        // SAFETY: `msg` is a valid out-pointer. GetMessageW blocks until a
-        // message for this thread arrives and returns 0 for WM_QUIT, -1 on
-        // error.
+        // SAFETY: `msg` is a valid out-pointer. GetMessageW blocks until a message for this thread
+        // arrives and returns 0 for WM_QUIT, -1 on error.
         let result = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
         if result == -1 || result == 0 {
             break;
@@ -256,9 +260,8 @@ pub fn report_fatal_error(message: &str) {
 }
 
 fn load_app_icon(hinstance: HINSTANCE) -> HICON {
-    // SAFETY: resource id 1 (embedded icon group). Integer resource ids below
-    // 0x10000 are passed as MAKEINTRESOURCE-style pointers and are not
-    // dereferenced by Windows.
+    // SAFETY: resource id 1 (embedded icon group). Integer resource ids below 0x10000 are passed as
+    // MAKEINTRESOURCE-style pointers and are not dereferenced by Windows.
     let icon = unsafe { LoadIconW(hinstance, 1 as *const u16) };
     if icon.is_null() {
         // SAFETY: falls back to the shared system application icon.
@@ -302,9 +305,8 @@ fn register_window_classes(hinstance: HINSTANCE, icon: HICON) -> Result<(), io::
             lpszClassName: wide.as_ptr(),
             hIconSm: class_icon,
         };
-        // SAFETY: `class` is fully initialised with cbSize set and
-        // `lpszClassName` points to a NUL-terminated buffer alive during the
-        // call. Windows copies the class information.
+        // SAFETY: `class` is fully initialised with cbSize set and `lpszClassName` points to a
+        // NUL-terminated buffer alive during the call. Windows copies the class information.
         let atom = unsafe { RegisterClassExW(&class) };
         if atom == 0 {
             // SAFETY: reads the last error of the failed RegisterClassExW call.
@@ -386,6 +388,12 @@ unsafe extern "system" fn controller_proc(
             }
             0
         }
+        messages::OVERLAY_FOCUS_CHANGED => {
+            if let Some(app) = unsafe { app_mut(hwnd) } {
+                app.refresh_overlay_focus();
+            }
+            0
+        }
         messages::GET_STATUS => {
             if lparam != 0 {
                 if let Some(app) = unsafe { app_mut(hwnd) } {
@@ -456,6 +464,12 @@ unsafe extern "system" fn controller_proc(
                 app.on_power_broadcast(wparam);
             }
             1
+        }
+        WM_DISPLAYCHANGE => {
+            if let Some(app) = unsafe { app_mut(hwnd) } {
+                app.on_display_change();
+            }
+            0
         }
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION => {
@@ -534,6 +548,13 @@ fn handle_tray_menu(hwnd: HWND) {
     }
 }
 
+/// Converts a timer delay to Win32 milliseconds, rounding up so the timer
+/// never fires before the deadline.
+fn timer_millis(wait: Duration) -> u32 {
+    let millis = wait.as_nanos().div_ceil(1_000_000);
+    millis.clamp(1, u32::MAX as u128) as u32
+}
+
 impl App {
     fn new(
         hinstance: HINSTANCE,
@@ -551,6 +572,8 @@ impl App {
             config_path,
             saved,
             overlay_windows: Vec::new(),
+            last_overlay_seconds: None,
+            active_overlay_plan: None,
             settings_hwnd: ptr::null_mut(),
             taskbar_created_msg,
             shutting_down: false,
@@ -586,12 +609,18 @@ impl App {
             TIMER_OVERLAY_COUNTDOWN => {
                 let now = Instant::now();
                 match self.core.overlay_tick(now) {
-                    OverlayTick::Remaining(seconds) => self.broadcast_remaining(seconds),
+                    OverlayTick::Remaining(seconds) => {
+                        if self.last_overlay_seconds != Some(seconds) {
+                            self.last_overlay_seconds = Some(seconds);
+                            self.broadcast_remaining(seconds);
+                        }
+                    }
                     OverlayTick::Closed(_) => {
                         self.close_overlay_windows();
                         self.sync_schedule();
                     }
                     OverlayTick::Idle => {
+                        self.last_overlay_seconds = None;
                         win32::kill_timer(self.controller, TIMER_OVERLAY_COUNTDOWN);
                     }
                 }
@@ -608,23 +637,51 @@ impl App {
             Some(wait) if wait.is_zero() => {
                 win32::kill_timer(self.controller, TIMER_REMINDER);
                 if let Some(plan) = self.core.reminder_timer_fired(now) {
-                    self.show_overlay(plan, now);
+                    if !self.show_overlay(plan, now) {
+                        // `show_overlay` dismissed the failed overlay and
+                        // scheduled a fresh interval; arm the timer for it
+                        // without recursing into `sync_schedule`.
+                        if let Some(next) = self.core.timer_wait(now) {
+                            self.arm_reminder_timer(next);
+                        }
+                    }
                 }
             }
-            Some(wait) => {
-                let millis = wait.as_millis().clamp(1, u32::MAX as u128) as u32;
-                win32::kill_timer(self.controller, TIMER_REMINDER);
-                win32::set_timer(self.controller, TIMER_REMINDER, millis);
-            }
+            Some(wait) => self.arm_reminder_timer(wait),
             None => win32::kill_timer(self.controller, TIMER_REMINDER),
+        }
+    }
+
+    fn arm_reminder_timer(&mut self, wait: Duration) {
+        let millis = timer_millis(wait);
+        win32::kill_timer(self.controller, TIMER_REMINDER);
+        win32::set_timer(self.controller, TIMER_REMINDER, millis);
+    }
+
+    fn refresh_overlay_focus(&self) {
+        if self.overlay_windows.is_empty() {
+            return;
+        }
+        // SAFETY: reads the foreground window of this desktop; no ownership.
+        let foreground = unsafe { GetForegroundWindow() };
+        let has_focus = !foreground.is_null() && self.overlay_windows.contains(&foreground);
+        for &hwnd in &self.overlay_windows {
+            // SAFETY: each handle is a live overlay window of this thread. The
+            // handler only updates its focus flag and invalidates its rect.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    messages::OVERLAY_FOCUS_STATE,
+                    usize::from(has_focus),
+                    0,
+                );
+            }
         }
     }
 
     fn broadcast_remaining(&self, seconds: u64) {
         for &hwnd in &self.overlay_windows {
-            // SAFETY: each handle is a live overlay window of this thread. The
-            // overlay procedure only updates its countdown rect and never
-            // calls back into the controller synchronously.
+            // SAFETY: each handle is a live overlay window of this thread.
             unsafe {
                 SendMessageW(hwnd, messages::OVERLAY_REMAINING, seconds as WPARAM, 0);
             }
@@ -634,6 +691,16 @@ impl App {
     /// Creates the overlay windows for `plan`. On failure the overlay state is
     /// dismissed so no stale "overlay active" state can block reminders.
     fn show_overlay(&mut self, plan: OverlayPlan, now: Instant) -> bool {
+        let remaining_secs = plan.duration.as_secs();
+        self.create_overlay_windows_for(&plan, now, remaining_secs)
+    }
+
+    fn create_overlay_windows_for(
+        &mut self,
+        plan: &OverlayPlan,
+        now: Instant,
+        remaining_secs: u64,
+    ) -> bool {
         let mut monitors = monitors::enumerate_monitors();
         if monitors.is_empty() {
             // Defensive fallback; a normal interactive desktop always reports
@@ -658,7 +725,6 @@ impl App {
             };
             monitors.push(MonitorInfo {
                 rect,
-                work_rect: rect,
                 is_primary: true,
                 dpi: 96,
             });
@@ -667,13 +733,17 @@ impl App {
             self.controller,
             self.hinstance,
             &monitors,
-            &plan,
+            plan,
+            remaining_secs,
         );
         if windows.is_empty() {
             self.core.dismiss_overlay(now);
             return false;
         }
         self.overlay_windows = windows;
+        self.last_overlay_seconds = Some(remaining_secs);
+        self.active_overlay_plan = Some(plan.clone());
+        self.refresh_overlay_focus();
         win32::set_timer(
             self.controller,
             TIMER_OVERLAY_COUNTDOWN,
@@ -684,8 +754,37 @@ impl App {
 
     fn close_overlay_windows(&mut self) {
         win32::kill_timer(self.controller, TIMER_OVERLAY_COUNTDOWN);
+        self.last_overlay_seconds = None;
+        self.active_overlay_plan = None;
         let windows = std::mem::take(&mut self.overlay_windows);
         overlay::window::destroy_overlay_windows(&windows);
+    }
+
+    /// Monitor layout changed: rebuild the visible overlay on the new monitors
+    /// while keeping the remaining display time.
+    fn on_display_change(&mut self) {
+        if !self.core.is_overlay_active() {
+            return;
+        }
+        let Some(plan) = self.active_overlay_plan.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        let Some(remaining) = self.core.overlay_remaining(now) else {
+            return;
+        };
+        if remaining.is_zero() {
+            if self.core.dismiss_overlay(now).is_some() {
+                self.close_overlay_windows();
+                self.sync_schedule();
+            }
+            return;
+        }
+        let remaining_secs = countdown_seconds(remaining);
+        self.close_overlay_windows();
+        if !self.create_overlay_windows_for(&plan, now, remaining_secs) {
+            self.sync_schedule();
+        }
     }
 
     /// The user held the space bar for 10 seconds.
@@ -803,17 +902,22 @@ impl App {
             self.close_overlay_windows();
             self.sync_schedule();
         } else if session::is_unlock(wparam) {
-            self.core.on_session_unlock();
+            self.core.on_session_unlock(Instant::now());
             // Shows an overdue reminder exactly once or re-arms the timer.
             self.sync_schedule();
         }
     }
 
     fn on_power_broadcast(&mut self, wparam: usize) {
+        let now = Instant::now();
+        if power::is_suspend(wparam) {
+            self.core.on_suspend(now);
+            return;
+        }
         if !power::is_resume(wparam) {
             return;
         }
-        let now = Instant::now();
+        self.core.on_resume(now);
         if self.core.is_overlay_active() {
             // Re-evaluate an overlay that was visible when the system slept.
             match self.core.overlay_tick(now) {
@@ -847,9 +951,8 @@ impl App {
         let settings_hwnd = self.settings_hwnd;
         self.settings_hwnd = ptr::null_mut();
         if !settings_hwnd.is_null() && unsafe { IsWindow(settings_hwnd) } != 0 {
-            // SAFETY: destroying our own settings window; its WM_NCDESTROY
-            // drops the context and posts SETTINGS_CLOSED (ignored while
-            // shutting down). No borrow of App is taken re-entrantly.
+            // SAFETY: destroying our own settings window; its WM_NCDESTROY drops the context and
+            // posts SETTINGS_CLOSED (ignored while shutting down).
             unsafe {
                 DestroyWindow(settings_hwnd);
             }
@@ -867,5 +970,21 @@ impl App {
                 DestroyWindow(self.controller);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_millis_rounds_up() {
+        assert_eq!(timer_millis(Duration::ZERO), 1);
+        assert_eq!(timer_millis(Duration::from_nanos(1)), 1);
+        assert_eq!(timer_millis(Duration::from_millis(1)), 1);
+        assert_eq!(timer_millis(Duration::from_micros(1001)), 2);
+        assert_eq!(timer_millis(Duration::from_millis(2000)), 2000);
+        assert_eq!(timer_millis(Duration::from_secs(3600)), 3_600_000);
+        assert_eq!(timer_millis(Duration::from_secs(u64::MAX / 2)), u32::MAX);
     }
 }

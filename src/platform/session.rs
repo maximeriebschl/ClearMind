@@ -1,8 +1,4 @@
-//! Windows session notifications (lock / unlock).
-//!
-//! The hidden controller window registers with `WTSRegisterSessionNotification`
-//! so it receives `WM_WTSSESSION_CHANGE` for the current session only. No
-//! background thread or polling is involved.
+//! Session lock / unlock notifications via `WM_WTSSESSION_CHANGE`.
 
 // `HWND` is an opaque handle passed back to Win32, never dereferenced by Rust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]

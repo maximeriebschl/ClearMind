@@ -1,7 +1,4 @@
-//! ClearMind executable entry point.
-//!
-//! The process is a GUI application (`windows` subsystem in release builds)
-//! with a single UI thread and a single message loop.
+//! ClearMind executable entry point (GUI subsystem in release builds).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

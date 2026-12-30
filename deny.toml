@@ -1,8 +1,5 @@
 # cargo-deny configuration for ClearMind.
-#
-# ClearMind itself is currently published without a license (see
-# LEGAL-NOTES.md); third-party crates must use one of the permissive licenses
-# listed below.
+# Third-party crates must use one of the permissive licenses listed below.
 
 [graph]
 targets = []
@@ -15,7 +12,7 @@ yanked = "deny"
 
 [licenses]
 version = 2
-# ClearMind has no project license yet; ignore the workspace crate itself.
+# Ignore the workspace crate itself (publish = false).
 private = { ignore = true }
 allow = [
     "MIT",

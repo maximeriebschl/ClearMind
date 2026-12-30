@@ -1,7 +1,4 @@
-//! Optional Windows autostart via the per-user `Run` registry key:
-//! `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`.
-//!
-//! No service, no scheduled task and no administrator rights are involved.
+//! Optional per-user autostart via `HKCU\...\Run`; no admin rights needed.
 
 use std::fmt;
 use std::io;
@@ -171,9 +168,8 @@ pub fn enable() -> Result<(), StartupError> {
     let wide = to_wide(&command);
     let value_name = to_wide(VALUE_NAME);
     let key = open_run_key()?;
-    // SAFETY: `key` is a valid open key, `value_name` is NUL-terminated and
-    // `wide` is a live UTF-16 buffer whose byte length is passed correctly
-    // (including the terminating NUL).
+    // SAFETY: `key` is a valid open key, `value_name` is NUL-terminated and `wide` is a live UTF-16
+    // buffer whose byte length is passed correctly (including the terminating NUL).
     let status = unsafe {
         RegSetValueExW(
             key,

@@ -1,9 +1,4 @@
-//! Pure reminder scheduling logic.
-//!
-//! The scheduler never touches Win32. It only tracks *when* a reminder is due;
-//! the application layer turns [`ReminderScheduler::time_until_due`] into a
-//! single-shot `SetTimer` and reports back when the timer fired, when the
-//! overlay was shown and when it was closed again.
+//! Pure reminder scheduling logic; no Win32 dependencies.
 
 use std::time::{Duration, Instant};
 
@@ -253,6 +248,27 @@ mod tests {
         // ... and the next one is a full interval later, not a catch-up burst.
         assert!(!s.is_due(t_after_lock));
         assert_eq!(s.time_until_due(t_after_lock), Some(30 * MIN));
+    }
+
+    #[test]
+    fn fine_ticks_change_countdown_once_per_whole_second() {
+        let opened = Instant::now();
+        let duration = Duration::from_secs(10);
+        let mut seen = vec![countdown_seconds(overlay_remaining(
+            opened, duration, opened,
+        ))];
+        for step in 1..=50 {
+            let now = opened + Duration::from_millis(step * 200);
+            let value = countdown_seconds(overlay_remaining(opened, duration, now));
+            if value != *seen.last().unwrap() {
+                seen.push(value);
+            }
+            assert_eq!(
+                overlay_remaining(opened, duration, now).is_zero(),
+                step >= 50
+            );
+        }
+        assert_eq!(seen, vec![10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
     }
 
     #[test]

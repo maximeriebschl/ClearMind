@@ -77,10 +77,6 @@ impl TrayIcon {
         }
     }
 
-    pub fn is_added(&self) -> bool {
-        self.added
-    }
-
     fn data(&self, tooltip: &str) -> NOTIFYICONDATAW {
         // SAFETY: NOTIFYICONDATAW is a plain C struct; the all-zero value is
         // valid and every field used by the shell is set below.
@@ -152,9 +148,8 @@ fn fill_wide(destination: &mut [u16], text: &str) {
 /// Shows the tray context menu at the cursor position and returns the chosen
 /// command. `paused` selects between "pausieren" and "fortsetzen".
 pub fn show_context_menu(hwnd: HWND, paused: bool) -> Option<MenuCommand> {
-    // SAFETY: the menu is created, used and destroyed on the UI thread for our
-    // own hidden controller window. `TrackPopupMenu` runs its own modal menu
-    // loop on this thread while the app is otherwise idle.
+    // SAFETY: the menu is created, used and destroyed on the UI thread for our own hidden
+    // controller window.
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
