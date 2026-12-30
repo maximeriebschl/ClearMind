@@ -6,7 +6,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -28,7 +28,7 @@ use crate::monitors::MonitorInfo;
 use crate::overlay::keyboard::{HoldTracker, KeyDownOutcome, KeyUpOutcome};
 use crate::overlay::render::{self, OverlayLayout, OverlayView};
 use crate::platform::win32::{self, to_wide};
-use crate::state::OverlayPlan;
+use crate::state::{format_countdown, OverlayPlan};
 
 /// Window class name of the overlay windows.
 pub const OVERLAY_CLASS: &str = "ClearMindOverlay";
@@ -344,7 +344,7 @@ fn paint(hwnd: HWND, ctx: &mut OverlayCtx) {
             EndPaint(hwnd, &ps);
             return;
         }
-        let countdown = format!("Noch {} s", ctx.remaining_secs);
+        let countdown = format_countdown(Duration::from_secs(ctx.remaining_secs));
         let hold_fraction = ctx.hold.progress_fraction(Instant::now());
         let hint = if ctx.overlay_has_focus {
             render::HOLD_HINT
@@ -357,7 +357,6 @@ fn paint(hwnd: HWND, ctx: &mut OverlayCtx) {
             dpi: ctx.dpi,
             text: &ctx.text,
             hint,
-            auto_close: render::AUTO_CLOSE_HINT,
             countdown: &countdown,
             hold_fraction,
         };
