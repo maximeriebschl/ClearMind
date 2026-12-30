@@ -251,6 +251,27 @@ mod tests {
     }
 
     #[test]
+    fn fine_ticks_change_countdown_once_per_whole_second() {
+        let opened = Instant::now();
+        let duration = Duration::from_secs(10);
+        let mut seen = vec![countdown_seconds(overlay_remaining(
+            opened, duration, opened,
+        ))];
+        for step in 1..=50 {
+            let now = opened + Duration::from_millis(step * 200);
+            let value = countdown_seconds(overlay_remaining(opened, duration, now));
+            if value != *seen.last().unwrap() {
+                seen.push(value);
+            }
+            assert_eq!(
+                overlay_remaining(opened, duration, now).is_zero(),
+                step >= 50
+            );
+        }
+        assert_eq!(seen, vec![10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+    }
+
+    #[test]
     fn overlay_remaining_and_countdown_seconds() {
         let opened = Instant::now();
         let duration = Duration::from_secs(60);

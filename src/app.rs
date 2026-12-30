@@ -33,9 +33,9 @@ pub const CONTROLLER_CLASS: &str = "ClearMindController";
 
 /// Reminder interval timer on the controller window (one-shot).
 pub const TIMER_REMINDER: usize = 1;
-/// One-second countdown timer while an overlay is visible.
+/// Countdown timer while an overlay is visible.
 pub const TIMER_OVERLAY_COUNTDOWN: usize = 2;
-const OVERLAY_COUNTDOWN_INTERVAL_MS: u32 = 1000;
+const OVERLAY_COUNTDOWN_INTERVAL_MS: u32 = 200;
 
 /// Custom window messages (`WM_APP + n`).
 pub mod messages {
@@ -79,6 +79,8 @@ struct App {
     /// Last settings that were written to (or read from) disk.
     saved: Settings,
     overlay_windows: Vec<HWND>,
+    /// Whole seconds last sent to the overlays, to skip unchanged updates.
+    last_overlay_seconds: Option<u64>,
     settings_hwnd: HWND,
     taskbar_created_msg: u32,
     shutting_down: bool,
@@ -522,6 +524,13 @@ fn handle_tray_menu(hwnd: HWND) {
     }
 }
 
+/// Converts a timer delay to Win32 milliseconds, rounding up so the timer
+/// never fires before the deadline.
+fn timer_millis(wait: Duration) -> u32 {
+    let millis = wait.as_nanos().div_ceil(1_000_000);
+    millis.clamp(1, u32::MAX as u128) as u32
+}
+
 impl App {
     fn new(
         hinstance: HINSTANCE,
@@ -539,6 +548,7 @@ impl App {
             config_path,
             saved,
             overlay_windows: Vec::new(),
+            last_overlay_seconds: None,
             settings_hwnd: ptr::null_mut(),
             taskbar_created_msg,
             shutting_down: false,
@@ -574,12 +584,18 @@ impl App {
             TIMER_OVERLAY_COUNTDOWN => {
                 let now = Instant::now();
                 match self.core.overlay_tick(now) {
-                    OverlayTick::Remaining(seconds) => self.broadcast_remaining(seconds),
+                    OverlayTick::Remaining(seconds) => {
+                        if self.last_overlay_seconds != Some(seconds) {
+                            self.last_overlay_seconds = Some(seconds);
+                            self.broadcast_remaining(seconds);
+                        }
+                    }
                     OverlayTick::Closed(_) => {
                         self.close_overlay_windows();
                         self.sync_schedule();
                     }
                     OverlayTick::Idle => {
+                        self.last_overlay_seconds = None;
                         win32::kill_timer(self.controller, TIMER_OVERLAY_COUNTDOWN);
                     }
                 }
@@ -612,7 +628,7 @@ impl App {
     }
 
     fn arm_reminder_timer(&mut self, wait: Duration) {
-        let millis = wait.as_millis().clamp(1, u32::MAX as u128) as u32;
+        let millis = timer_millis(wait);
         win32::kill_timer(self.controller, TIMER_REMINDER);
         win32::set_timer(self.controller, TIMER_REMINDER, millis);
     }
@@ -668,6 +684,7 @@ impl App {
             return false;
         }
         self.overlay_windows = windows;
+        self.last_overlay_seconds = Some(plan.duration.as_secs());
         win32::set_timer(
             self.controller,
             TIMER_OVERLAY_COUNTDOWN,
@@ -678,6 +695,7 @@ impl App {
 
     fn close_overlay_windows(&mut self) {
         win32::kill_timer(self.controller, TIMER_OVERLAY_COUNTDOWN);
+        self.last_overlay_seconds = None;
         let windows = std::mem::take(&mut self.overlay_windows);
         overlay::window::destroy_overlay_windows(&windows);
     }
@@ -860,5 +878,21 @@ impl App {
                 DestroyWindow(self.controller);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_millis_rounds_up() {
+        assert_eq!(timer_millis(Duration::ZERO), 1);
+        assert_eq!(timer_millis(Duration::from_nanos(1)), 1);
+        assert_eq!(timer_millis(Duration::from_millis(1)), 1);
+        assert_eq!(timer_millis(Duration::from_micros(1001)), 2);
+        assert_eq!(timer_millis(Duration::from_millis(2000)), 2000);
+        assert_eq!(timer_millis(Duration::from_secs(3600)), 3_600_000);
+        assert_eq!(timer_millis(Duration::from_secs(u64::MAX / 2)), u32::MAX);
     }
 }
