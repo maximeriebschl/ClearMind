@@ -134,11 +134,27 @@ jobs:
           path: ${{ env.ZIP_PATH }}
 
       - name: Publish GitHub release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "v$env:VERSION"
-          gh release create $tag $env:ZIP_PATH --target $env:GITHUB_SHA --title "ClearMind $env:VERSION" --generate-notes
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = "v$env:VERSION"
+            $title = "ClearMind $env:VERSION"
+          } else {
+            $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+            $tag = "v$env:VERSION-main.$shortSha"
+            $title = "ClearMind $env:VERSION (main $shortSha)"
+          }
+          $previous = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          $exists = $LASTEXITCODE -eq 0
+          $ErrorActionPreference = $previous
+          if ($exists) {
+            gh release upload $tag $env:ZIP_PATH --clobber
+          } else {
+            gh release create $tag $env:ZIP_PATH --target $env:GITHUB_SHA --title $title --generate-notes
+          }
