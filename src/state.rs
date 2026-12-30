@@ -364,6 +364,19 @@ mod tests {
     }
 
     #[test]
+    fn failed_overlay_dismissal_schedules_a_fresh_interval() {
+        let t0 = Instant::now();
+        let mut core = AppCore::new(Settings::default(), t0);
+        let due = t0 + Duration::from_secs(30 * 60);
+        core.reminder_timer_fired(due).unwrap();
+        // Overlay creation failed right when the reminder became due.
+        assert_eq!(core.dismiss_overlay(due), Some(OverlayKind::Reminder));
+        // The timer must be re-armed for a full interval, never immediately due.
+        assert_eq!(core.timer_wait(due), Some(Duration::from_secs(30 * 60)));
+        assert!(core.reminder_timer_fired(due).is_none());
+    }
+
+    #[test]
     fn dismiss_by_hold_restarts_interval() {
         let t0 = Instant::now();
         let mut core = AppCore::new(Settings::default(), t0);

@@ -596,16 +596,25 @@ impl App {
             Some(wait) if wait.is_zero() => {
                 win32::kill_timer(self.controller, TIMER_REMINDER);
                 if let Some(plan) = self.core.reminder_timer_fired(now) {
-                    self.show_overlay(plan, now);
+                    if !self.show_overlay(plan, now) {
+                        // `show_overlay` dismissed the failed overlay and
+                        // scheduled a fresh interval; arm the timer for it
+                        // without recursing into `sync_schedule`.
+                        if let Some(next) = self.core.timer_wait(now) {
+                            self.arm_reminder_timer(next);
+                        }
+                    }
                 }
             }
-            Some(wait) => {
-                let millis = wait.as_millis().clamp(1, u32::MAX as u128) as u32;
-                win32::kill_timer(self.controller, TIMER_REMINDER);
-                win32::set_timer(self.controller, TIMER_REMINDER, millis);
-            }
+            Some(wait) => self.arm_reminder_timer(wait),
             None => win32::kill_timer(self.controller, TIMER_REMINDER),
         }
+    }
+
+    fn arm_reminder_timer(&mut self, wait: Duration) {
+        let millis = wait.as_millis().clamp(1, u32::MAX as u128) as u32;
+        win32::kill_timer(self.controller, TIMER_REMINDER);
+        win32::set_timer(self.controller, TIMER_REMINDER, millis);
     }
 
     fn broadcast_remaining(&self, seconds: u64) {
