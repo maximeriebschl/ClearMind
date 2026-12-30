@@ -149,7 +149,7 @@ fn pause_and_resume_from_tray_or_settings() {
 }
 
 #[test]
-fn session_lock_hides_overlay_and_unlock_shows_due_reminder_once() {
+fn session_lock_hides_overlay_and_long_unlock_starts_fresh_interval() {
     let t0 = Instant::now();
     let mut core = core_with(fast_settings(), t0);
     let due = t0 + MIN;
@@ -164,16 +164,19 @@ fn session_lock_hides_overlay_and_unlock_shows_due_reminder_once() {
     assert_eq!(core.timer_wait(locked_at + 10 * MIN), None);
     assert!(core.reminder_timer_fired(locked_at + 10 * MIN).is_none());
 
-    // Unlock two hours later: the reminder is overdue and shown once.
+    // Unlock two hours later: the break was long enough to reset the interval.
     let unlock = locked_at + 120 * MIN;
-    core.on_session_unlock();
+    core.on_session_unlock(unlock);
     assert!(!core.is_locked());
-    assert_eq!(core.timer_wait(unlock), Some(Duration::ZERO));
-    let plan = core.reminder_timer_fired(unlock).expect("late reminder");
+    assert_eq!(core.timer_wait(unlock), Some(MIN));
+    assert!(core.reminder_timer_fired(unlock).is_none());
+    let plan = core
+        .reminder_timer_fired(unlock + MIN)
+        .expect("fresh reminder");
     assert_eq!(plan.kind, OverlayKind::Reminder);
     // No catch-up burst.
-    assert!(core.reminder_timer_fired(unlock + SEC).is_none());
-    let closed = unlock + 10 * SEC;
+    assert!(core.reminder_timer_fired(unlock + MIN + SEC).is_none());
+    let closed = unlock + MIN + 10 * SEC;
     assert_eq!(
         core.overlay_tick(closed),
         OverlayTick::Closed(OverlayKind::Reminder)
@@ -188,22 +191,37 @@ fn lock_before_deadline_and_short_unlock_keeps_remaining_time() {
     core.on_session_lock(t0 + 20 * SEC);
     assert_eq!(core.on_session_lock(t0 + 21 * SEC), None);
     let unlock = t0 + 35 * SEC;
-    core.on_session_unlock();
-    // Deadline stays at t0 + 60 s: 25 s remain.
+    core.on_session_unlock(unlock);
+    // Shorter than five minutes: deadline stays at t0 + 60 s, 25 s remain.
     assert_eq!(core.timer_wait(unlock), Some(25 * SEC));
     assert!(core.reminder_timer_fired(unlock + 24 * SEC).is_none());
     assert!(core.reminder_timer_fired(unlock + 25 * SEC).is_some());
 }
 
 #[test]
-fn resume_from_sleep_shows_missed_reminder_once() {
+fn resume_from_short_sleep_shows_missed_reminder_once() {
     let t0 = Instant::now();
     let mut core = core_with(fast_settings(), t0);
-    // Laptop slept for 6 hours; no timer message was delivered.
-    let wake = t0 + 6 * 60 * MIN;
+    core.on_suspend(t0 + 50 * SEC);
+    // Laptop slept for about three minutes; no timer message was delivered.
+    let wake = t0 + 4 * MIN;
+    core.on_resume(wake);
     assert_eq!(core.timer_wait(wake), Some(Duration::ZERO));
     assert!(core.reminder_timer_fired(wake).is_some());
     assert!(core.reminder_timer_fired(wake + SEC).is_none());
+}
+
+#[test]
+fn resume_from_long_sleep_starts_fresh_interval() {
+    let t0 = Instant::now();
+    let mut core = core_with(fast_settings(), t0);
+    core.on_suspend(t0 + 50 * SEC);
+    // Sleeping for six minutes counts as a real break: no missed reminder.
+    let wake = t0 + 6 * MIN;
+    core.on_resume(wake);
+    assert_eq!(core.timer_wait(wake), Some(MIN));
+    assert!(core.reminder_timer_fired(wake).is_none());
+    assert!(core.reminder_timer_fired(wake + MIN).is_some());
 }
 
 #[test]
@@ -213,7 +231,9 @@ fn resume_from_sleep_with_expired_overlay_closes_it() {
     let due = t0 + MIN;
     core.reminder_timer_fired(due).unwrap();
     // Sleep begins while the overlay is visible; wake 2 hours later.
+    core.on_suspend(due);
     let wake = due + 120 * MIN;
+    core.on_resume(wake);
     assert_eq!(core.overlay_remaining(wake), Some(Duration::ZERO));
     assert_eq!(
         core.overlay_tick(wake),

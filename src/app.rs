@@ -815,17 +815,22 @@ impl App {
             self.close_overlay_windows();
             self.sync_schedule();
         } else if session::is_unlock(wparam) {
-            self.core.on_session_unlock();
+            self.core.on_session_unlock(Instant::now());
             // Shows an overdue reminder exactly once or re-arms the timer.
             self.sync_schedule();
         }
     }
 
     fn on_power_broadcast(&mut self, wparam: usize) {
+        let now = Instant::now();
+        if power::is_suspend(wparam) {
+            self.core.on_suspend(now);
+            return;
+        }
         if !power::is_resume(wparam) {
             return;
         }
-        let now = Instant::now();
+        self.core.on_resume(now);
         if self.core.is_overlay_active() {
             // Re-evaluate an overlay that was visible when the system slept.
             match self.core.overlay_tick(now) {
