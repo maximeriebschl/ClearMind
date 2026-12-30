@@ -9,7 +9,10 @@ use std::ptr;
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EndPaint, InvalidateRect, SelectObject, PAINTSTRUCT, SRCCOPY,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, PostMessageW,
@@ -335,6 +338,12 @@ fn paint(hwnd: HWND, ctx: &mut OverlayCtx) {
         }
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
+        let width = rc.right - rc.left;
+        let height = rc.bottom - rc.top;
+        if width <= 0 || height <= 0 {
+            EndPaint(hwnd, &ps);
+            return;
+        }
         let countdown = format!("Noch {} s", ctx.remaining_secs);
         let hold_fraction = ctx.hold.progress_fraction(Instant::now());
         let hint = if ctx.overlay_has_focus {
@@ -343,8 +352,8 @@ fn paint(hwnd: HWND, ctx: &mut OverlayCtx) {
             render::NO_FOCUS_HINT
         };
         let view = OverlayView {
-            width: rc.right - rc.left,
-            height: rc.bottom - rc.top,
+            width,
+            height,
             dpi: ctx.dpi,
             text: &ctx.text,
             hint,
@@ -352,8 +361,33 @@ fn paint(hwnd: HWND, ctx: &mut OverlayCtx) {
             countdown: &countdown,
             hold_fraction,
         };
-        if let Some(layout) = render::paint_overlay(hdc, &view) {
-            apply_layout(ctx, &layout);
+        // Draw the whole frame into an off-screen bitmap and copy it in one
+        // BitBlt, so partial repaints never show a half-finished frame.
+        let memory_dc = CreateCompatibleDC(hdc);
+        let bitmap = if memory_dc.is_null() {
+            std::ptr::null_mut()
+        } else {
+            CreateCompatibleBitmap(hdc, width, height)
+        };
+        if !memory_dc.is_null() && !bitmap.is_null() {
+            let previous = SelectObject(memory_dc, bitmap);
+            if let Some(layout) = render::paint_overlay(memory_dc, &view) {
+                apply_layout(ctx, &layout);
+            }
+            BitBlt(hdc, 0, 0, width, height, memory_dc, 0, 0, SRCCOPY);
+            SelectObject(memory_dc, previous);
+            DeleteObject(bitmap);
+            DeleteDC(memory_dc);
+        } else {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            if !memory_dc.is_null() {
+                DeleteDC(memory_dc);
+            }
+            if let Some(layout) = render::paint_overlay(hdc, &view) {
+                apply_layout(ctx, &layout);
+            }
         }
         EndPaint(hwnd, &ps);
     }
