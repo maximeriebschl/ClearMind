@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsChild,
-    IsDialogMessageW, IsIconic, IsWindow, LoadCursorW, LoadIconW, MessageBoxW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, ShowWindow,
-    TranslateMessage, CREATESTRUCTW, HICON, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK,
-    MB_SETFOREGROUND, MSG, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE,
-    WM_NCDESTROY, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, IsChild, IsDialogMessageW, IsIconic, IsWindow, LoadCursorW, LoadIconW,
+    MessageBoxW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
+    SetForegroundWindow, ShowWindow, TranslateMessage, CREATESTRUCTW, HICON, IDC_ARROW,
+    IDI_APPLICATION, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MSG, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    WM_DESTROY, WM_ENDSESSION, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::config::{self, LoadStatus, SaveError, Settings};
@@ -49,6 +50,8 @@ pub mod messages {
     pub const OVERLAY_REMAINING: u32 = WM_APP + 3;
     /// Overlay → controller: the space bar was held long enough.
     pub const OVERLAY_HOLD_COMPLETE: u32 = WM_APP + 4;
+    /// Overlay → controller: keyboard focus moved between overlay windows.
+    pub const OVERLAY_FOCUS_CHANGED: u32 = WM_APP + 5;
     /// Settings → controller: write a `StatusSnapshot` to lParam.
     pub const GET_STATUS: u32 = WM_APP + 6;
     /// Settings → controller: write a clone of `Settings` to lParam.
@@ -61,6 +64,8 @@ pub mod messages {
     pub const TEST_OVERLAY: u32 = WM_APP + 10;
     /// Settings window destroyed → controller clears its handle.
     pub const SETTINGS_CLOSED: u32 = WM_APP + 11;
+    /// Controller → overlay: whether any overlay has focus (wParam != 0).
+    pub const OVERLAY_FOCUS_STATE: u32 = WM_APP + 12;
 }
 
 /// Test overlay request passed by pointer within a synchronous `SendMessageW`.
@@ -380,6 +385,12 @@ unsafe extern "system" fn controller_proc(
             }
             0
         }
+        messages::OVERLAY_FOCUS_CHANGED => {
+            if let Some(app) = unsafe { app_mut(hwnd) } {
+                app.refresh_overlay_focus();
+            }
+            0
+        }
         messages::GET_STATUS => {
             if lparam != 0 {
                 if let Some(app) = unsafe { app_mut(hwnd) } {
@@ -637,6 +648,27 @@ impl App {
         win32::set_timer(self.controller, TIMER_REMINDER, millis);
     }
 
+    fn refresh_overlay_focus(&self) {
+        if self.overlay_windows.is_empty() {
+            return;
+        }
+        // SAFETY: reads the foreground window of this desktop; no ownership.
+        let foreground = unsafe { GetForegroundWindow() };
+        let has_focus = !foreground.is_null() && self.overlay_windows.contains(&foreground);
+        for &hwnd in &self.overlay_windows {
+            // SAFETY: each handle is a live overlay window of this thread. The
+            // handler only updates its focus flag and invalidates its rect.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    messages::OVERLAY_FOCUS_STATE,
+                    usize::from(has_focus),
+                    0,
+                );
+            }
+        }
+    }
+
     fn broadcast_remaining(&self, seconds: u64) {
         for &hwnd in &self.overlay_windows {
             // SAFETY: each handle is a live overlay window of this thread.
@@ -689,6 +721,7 @@ impl App {
         }
         self.overlay_windows = windows;
         self.last_overlay_seconds = Some(plan.duration.as_secs());
+        self.refresh_overlay_focus();
         win32::set_timer(
             self.controller,
             TIMER_OVERLAY_COUNTDOWN,

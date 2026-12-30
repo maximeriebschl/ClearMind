@@ -13,8 +13,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 use crate::platform::win32::{create_font, to_wide, FONT_WEIGHT_REGULAR, FONT_WEIGHT_SEMIBOLD};
 use crate::theme::{self, ACCENT, BG, TEXT, TRACK};
 
-/// Hint shown under the reminder text.
+/// Hint shown under the reminder text while an overlay has focus.
 pub const HOLD_HINT: &str = "Leertaste 10 Sekunden gedrückt halten";
+/// Hint shown when no overlay has keyboard focus.
+pub const NO_FOCUS_HINT: &str = "Einmal klicken, dann Leertaste halten";
 /// Subtle hint that the overlay closes on its own.
 pub const AUTO_CLOSE_HINT: &str = "Schließt sich automatisch";
 

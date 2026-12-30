@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowPos, CREATESTRUCTW, HWND_TOPMOST, MA_ACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_MOUSEACTIVATE,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SYSCHAR, WM_TIMER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SYSCHAR, WM_TIMER, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -37,7 +37,7 @@ const HOLD_PROGRESS_INTERVAL_MS: u32 = 50;
 struct OverlayCtx {
     controller: HWND,
     dpi: u32,
-    is_primary: bool,
+    overlay_has_focus: bool,
     remaining_secs: u64,
     text: String,
     hold: HoldTracker,
@@ -70,14 +70,11 @@ pub fn create_overlay_windows(
 
     for (index, monitor) in monitors.iter().enumerate() {
         let is_primary = index == primary_index;
-        let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        if !is_primary {
-            ex_style |= WS_EX_NOACTIVATE;
-        }
+        let ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let ctx = Box::new(OverlayCtx {
             controller,
             dpi: monitor.dpi,
-            is_primary,
+            overlay_has_focus: false,
             remaining_secs: plan.duration.as_secs(),
             text: plan.text.clone(),
             hold: HoldTracker::new(),
@@ -240,9 +237,22 @@ pub unsafe extern "system" fn overlay_proc(
             0
         }
         WM_CHAR | WM_SYSCHAR => 0,
+        WM_SETFOCUS => {
+            notify_focus_changed(ctx);
+            0
+        }
         WM_KILLFOCUS => {
             // Losing focus always resets a running hold.
             reset_hold(hwnd, ctx);
+            notify_focus_changed(ctx);
+            0
+        }
+        messages::OVERLAY_FOCUS_STATE => {
+            let has_focus = wparam != 0;
+            if ctx.overlay_has_focus != has_focus {
+                ctx.overlay_has_focus = has_focus;
+                invalidate_all(hwnd);
+            }
             0
         }
         WM_TIMER => {
@@ -325,17 +335,18 @@ fn paint(hwnd: HWND, ctx: &mut OverlayCtx) {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let countdown = format!("Noch {} s", ctx.remaining_secs);
-        let hold_fraction = if ctx.is_primary {
-            ctx.hold.progress_fraction(Instant::now())
+        let hold_fraction = ctx.hold.progress_fraction(Instant::now());
+        let hint = if ctx.overlay_has_focus {
+            render::HOLD_HINT
         } else {
-            None
+            render::NO_FOCUS_HINT
         };
         let view = OverlayView {
             width: rc.right - rc.left,
             height: rc.bottom - rc.top,
             dpi: ctx.dpi,
             text: &ctx.text,
-            hint: render::HOLD_HINT,
+            hint,
             auto_close: render::AUTO_CLOSE_HINT,
             countdown: &countdown,
             hold_fraction,
@@ -378,7 +389,7 @@ fn invalidate_progress(hwnd: HWND, ctx: &OverlayCtx) {
 }
 
 fn handle_key_down(hwnd: HWND, ctx: &mut OverlayCtx, wparam: WPARAM, lparam: LPARAM) {
-    if !ctx.is_primary || wparam as u16 != VK_SPACE {
+    if wparam as u16 != VK_SPACE {
         return;
     }
     // Bit 30 of lParam is set for auto-repeat key-down messages.
@@ -393,7 +404,7 @@ fn handle_key_down(hwnd: HWND, ctx: &mut OverlayCtx, wparam: WPARAM, lparam: LPA
 }
 
 fn handle_key_up(hwnd: HWND, ctx: &mut OverlayCtx, wparam: WPARAM) {
-    if !ctx.is_primary || wparam as u16 != VK_SPACE {
+    if wparam as u16 != VK_SPACE {
         return;
     }
     match ctx.hold.key_up(Instant::now()) {
@@ -439,5 +450,13 @@ fn notify_hold_complete(ctx: &OverlayCtx) {
     // PostMessageW only queues the notification and never blocks.
     unsafe {
         PostMessageW(ctx.controller, messages::OVERLAY_HOLD_COMPLETE, 0, 0);
+    }
+}
+
+fn notify_focus_changed(ctx: &OverlayCtx) {
+    // SAFETY: as in `notify_hold_complete`; the controller recomputes the
+    // shared focus state once the new focus is settled.
+    unsafe {
+        PostMessageW(ctx.controller, messages::OVERLAY_FOCUS_CHANGED, 0, 0);
     }
 }
