@@ -257,7 +257,8 @@ pub fn load_from(path: &Path) -> (Settings, LoadStatus) {
         Err(_) => return (Settings::default(), LoadStatus::Unreadable),
     };
 
-    match serde_json::from_slice::<Settings>(&bytes) {
+    let json = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    match serde_json::from_slice::<Settings>(json) {
         Ok(settings) => (settings.normalized(), LoadStatus::Loaded),
         Err(_) => {
             // Keep the broken content for diagnosis, then replace it with defaults.

@@ -211,6 +211,21 @@ fn empty_or_overlong_text_in_file_falls_back_to_default() {
 }
 
 #[test]
+fn utf8_bom_is_skipped_when_loading() {
+    let dir = TempDir::new("bom");
+    let path = dir.path();
+    let mut content = vec![0xEF, 0xBB, 0xBF];
+    content.extend_from_slice(br#"{"IntervalMinutes": 15, "ReminderText": "Mit BOM."}"#);
+    fs::write(&path, content).unwrap();
+
+    let (settings, status) = load_from(&path);
+    assert_eq!(status, LoadStatus::Loaded);
+    assert_eq!(settings.interval_minutes, 15);
+    assert_eq!(settings.reminder_text, "Mit BOM.");
+    assert!(!corrupt_backup_path(&path).exists());
+}
+
+#[test]
 fn future_unknown_keys_are_ignored() {
     let dir = TempDir::new("future");
     let path = dir.path();

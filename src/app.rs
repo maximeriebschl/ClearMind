@@ -123,13 +123,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     register_window_classes(hinstance, icon)?;
 
     let config_path = config::config_path();
-    let (settings, _) = match config_path.as_deref() {
+    let (settings, load_status) = match config_path.as_deref() {
         Some(path) => config::load_from(path),
         None => (Settings::default(), LoadStatus::Unreadable),
     };
     // Reconcile the Run key with the saved preference. `sync` writes only when
-    // the stored command differs from the current executable path.
-    let _ = startup::sync(settings.start_with_windows);
+    // the stored command differs from the current executable path. When the
+    // settings file could not be read, keep the existing autostart entry
+    // instead of treating the defaults as the user's choice.
+    if load_status != LoadStatus::Unreadable {
+        let _ = startup::sync(settings.start_with_windows);
+    }
 
     let taskbar_message_text = win32::to_wide("TaskbarCreated");
     // SAFETY: the string is NUL-terminated and alive for the call.
